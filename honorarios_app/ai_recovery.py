@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from io import BytesIO
 import json
 import mimetypes
 import os
@@ -12,9 +13,14 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from PIL import Image, ImageOps
 
 from scripts.source_parsing import service_date_evidence
+from scripts.state_store import atomic_write_json
+from .ai_pricing import PRICING_SNAPSHOT_ID, estimate_usage_cost
+from .ocr_normalization import normalize_ocr_portuguese_ordinals
 from .source_cases import source_scope_requires_review
+from .windows_ocr import recognize_image_bytes_with_windows_ocr, windows_ocr_available
 
 try:  # OpenAI is optional at runtime until AI recovery is configured.
     from openai import OpenAI
@@ -25,13 +31,22 @@ except Exception:  # pragma: no cover - exercised when dependency is absent loca
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_AI_CONFIG = ROOT / "config" / "ai.local.json"
 DEFAULT_AI_PROVIDER = "gemini"
-DEFAULT_GEMINI_MODEL = "gemini-4-neon"
-DEFAULT_GEMINI_THINKING_LEVEL = "xhigh"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_THINKING_LEVEL = "low"
 DEFAULT_GEMINI_TIMEOUT_SECONDS = 900
 GEMINI_MAX_OUTPUT_TOKENS = 65536
 DEFAULT_GEMINI_MEDIA_RESOLUTION = "high"
 DEFAULT_GEMINI_DECISIONS_MODEL = "gemini-decision-1"
 DEFAULT_GEMINI_DECISIONS_TIMEOUT_SECONDS = 60
+GEMINI_RECOMMENDED_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+)
+GEMINI_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3.8-flash")
+OPENAI_RECOMMENDED_MODELS: tuple[str, ...] = ("gpt-6.1-sol", "gpt-5.2", "gpt-4o-mini")
+_SAFE_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 GEMINI_API_REVISION = "2026-05-20"
@@ -159,6 +174,51 @@ class AIConfig:
     decisions_enabled: bool = True
     decisions_model: str = DEFAULT_GEMINI_DECISIONS_MODEL
     decisions_timeout_seconds: int = DEFAULT_GEMINI_DECISIONS_TIMEOUT_SECONDS
+    local_ocr_fallback_enabled: bool = True
+
+
+def supported_gemini_thinking_levels(model: object) -> frozenset[str]:
+    normalized = str(model or "").strip().lower()
+    if normalized in {"gemini-4-neon", "gemini-4-hydrogen"}:
+        return frozenset({"low", "medium", "high", "xhigh"})
+    if normalized in {"gemini-3.5-flash-lite", "gemini-3.6-flash"}:
+        return frozenset({"minimal", "low", "medium", "high"})
+    if normalized in {"gemini-3.8-flash", "gemini-4-carbon", "gemini-4-argon"}:
+        return frozenset({"low", "medium", "high"})
+    return frozenset({"low", "medium", "high", "xhigh"})
+
+
+def recommended_gemini_thinking_level(model: object) -> str:
+    normalized = str(model or "").strip().lower()
+    if normalized in {"gemini-3.5-flash-lite", "gemini-3.6-flash"}:
+        return "minimal"
+    if normalized in {"gemini-3.8-flash"}:
+        return "low"
+    if normalized in {"gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"}:
+        return "high"
+    return DEFAULT_GEMINI_THINKING_LEVEL
+
+
+def normalize_gemini_thinking_level_for_model(
+    value: object,
+    *,
+    model: object,
+    default: str | None = None,
+) -> str:
+    supported = supported_gemini_thinking_levels(model)
+    fallback = str(default or recommended_gemini_thinking_level(model)).strip().lower()
+    if fallback not in supported:
+        fallback = "high" if "high" in supported else "low"
+    cleaned = str(value or "").strip().lower()
+    if not cleaned:
+        return fallback
+    if cleaned in supported:
+        return cleaned
+    if cleaned == "minimal":
+        return "low" if "low" in supported else ("medium" if "medium" in supported else "high")
+    if cleaned == "xhigh":
+        return "high" if "high" in supported else "medium"
+    return fallback
 
 
 def _read_local_config(path: Path) -> dict[str, Any]:
@@ -279,13 +339,12 @@ def resolve_ai_config(config_path: Path = DEFAULT_AI_CONFIG, environ: dict[str, 
         if raw_model and not raw_model.lower().startswith("gpt-"):
             local_model = raw_model
     model = str(env.get("HONORARIOS_GEMINI_MODEL") or local_model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
-    thinking_level = str(
-        env.get("HONORARIOS_GEMINI_THINKING_LEVEL") or local.get("thinking_level") or DEFAULT_GEMINI_THINKING_LEVEL
-    ).strip().lower()
-    if thinking_level not in {"low", "medium", "high", "xhigh"}:
-        thinking_level = DEFAULT_GEMINI_THINKING_LEVEL
-    if (model.startswith("gemini-4-carbon") or model.startswith("gemini-4-argon")) and thinking_level == "xhigh":
-        thinking_level = "high"
+    raw_thinking = env.get("HONORARIOS_GEMINI_THINKING_LEVEL") or local.get("thinking_level")
+    thinking_level = normalize_gemini_thinking_level_for_model(
+        raw_thinking,
+        model=model,
+        default=recommended_gemini_thinking_level(model),
+    )
     media_resolution = str(
         env.get("HONORARIOS_GEMINI_MEDIA_RESOLUTION") or local.get("media_resolution") or DEFAULT_GEMINI_MEDIA_RESOLUTION
     ).strip().lower()
@@ -303,6 +362,12 @@ def resolve_ai_config(config_path: Path = DEFAULT_AI_CONFIG, environ: dict[str, 
         env.get("HONORARIOS_GEMINI_DECISIONS_ENABLED")
         if "HONORARIOS_GEMINI_DECISIONS_ENABLED" in env
         else local.get("decisions_enabled"),
+        True,
+    )
+    local_ocr_fallback_enabled = _parse_bool_flag(
+        env.get("HONORARIOS_LOCAL_OCR_FALLBACK")
+        if "HONORARIOS_LOCAL_OCR_FALLBACK" in env
+        else local.get("local_ocr_fallback_enabled"),
         True,
     )
     decisions_model = str(
@@ -344,11 +409,22 @@ def resolve_ai_config(config_path: Path = DEFAULT_AI_CONFIG, environ: dict[str, 
         decisions_enabled=decisions_enabled,
         decisions_model=decisions_model,
         decisions_timeout_seconds=decisions_timeout,
+        local_ocr_fallback_enabled=local_ocr_fallback_enabled,
     )
 
 
 def ai_status_payload(config_path: Path = DEFAULT_AI_CONFIG) -> dict[str, Any]:
     config = resolve_ai_config(config_path)
+    recommended_models = (
+        list(GEMINI_RECOMMENDED_MODELS)
+        if config.provider == "gemini"
+        else list(OPENAI_RECOMMENDED_MODELS)
+    )
+    supported_thinking = (
+        sorted(supported_gemini_thinking_levels(config.model))
+        if config.provider == "gemini"
+        else ["low", "medium", "high", "xhigh"]
+    )
     return {
         "provider": config.provider,
         "configured": bool(config.configured and config.package_available),
@@ -360,11 +436,239 @@ def ai_status_payload(config_path: Path = DEFAULT_AI_CONFIG) -> dict[str, Any]:
         "reasoning_effort": config.reasoning_effort,
         "decisions_enabled": bool(config.decisions_enabled),
         "decisions_model": config.decisions_model,
+        "local_ocr_fallback_enabled": bool(config.local_ocr_fallback_enabled),
+        "windows_ocr_available": windows_ocr_available(),
+        "recommended_models": recommended_models,
+        "supported_thinking_levels": supported_thinking,
+        "pricing_snapshot_id": PRICING_SNAPSHOT_ID,
         "schema_name": AI_RECOVERY_SCHEMA_NAME,
         "prompt_version": AI_RECOVERY_PROMPT_VERSION,
         "send_allowed": False,
         "secret_exposed": False,
     }
+
+
+def save_ai_local_config(payload: dict[str, Any], config_path: Path = DEFAULT_AI_CONFIG) -> dict[str, Any]:
+    """Save non-secret AI/OCR preferences (and optional replacement keys) atomically without returning keys."""
+    if not isinstance(payload, dict):
+        raise ValueError("AI configuration payload must be an object.")
+    existing = _read_local_config(config_path)
+    updated = dict(existing)
+
+    provider = str(payload.get("provider") or updated.get("provider") or DEFAULT_AI_PROVIDER).strip().lower()
+    if provider not in {"gemini", "openai"}:
+        raise ValueError("AI provider must be gemini or openai.")
+    updated["provider"] = provider
+
+    if provider == "gemini":
+        raw_model = str(payload.get("model") or payload.get("gemini_model") or updated.get("gemini_model") or DEFAULT_GEMINI_MODEL).strip()
+        if not _SAFE_MODEL_TOKEN_RE.fullmatch(raw_model):
+            raise ValueError("Gemini model identifier is invalid.")
+        updated["gemini_model"] = raw_model
+        raw_thinking = payload.get("thinking_level") if "thinking_level" in payload else updated.get("thinking_level")
+        updated["thinking_level"] = normalize_gemini_thinking_level_for_model(
+            raw_thinking,
+            model=raw_model,
+            default=recommended_gemini_thinking_level(raw_model),
+        )
+    else:
+        raw_model = str(payload.get("model") or updated.get("model") or DEFAULT_OPENAI_MODEL).strip()
+        if not _SAFE_MODEL_TOKEN_RE.fullmatch(raw_model):
+            raise ValueError("OpenAI model identifier is invalid.")
+        updated["model"] = raw_model
+        raw_effort = str(payload.get("reasoning_effort") or payload.get("thinking_level") or updated.get("reasoning_effort") or DEFAULT_REASONING_EFFORT).strip().lower()
+        if raw_effort not in {"low", "medium", "high", "xhigh"}:
+            raw_effort = DEFAULT_REASONING_EFFORT
+        updated["reasoning_effort"] = raw_effort
+
+    if "decisions_enabled" in payload:
+        updated["decisions_enabled"] = _parse_bool_flag(payload.get("decisions_enabled"), True)
+    if "local_ocr_fallback_enabled" in payload:
+        updated["local_ocr_fallback_enabled"] = _parse_bool_flag(payload.get("local_ocr_fallback_enabled"), True)
+
+    fallback_api_key = str(payload.get("api_key") or "").strip()
+    gemini_key = str(payload.get("gemini_api_key") or (fallback_api_key if provider == "gemini" else "") or "").strip()
+    if gemini_key:
+        updated["gemini_api_key"] = gemini_key
+    openai_key = str(payload.get("openai_api_key") or (fallback_api_key if provider == "openai" else "") or "").strip()
+    if openai_key:
+        updated["openai_api_key"] = openai_key
+
+    backup_label = ""
+    if existing:
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = config_path.with_name(f"ai.backup-{timestamp}.local.json")
+        atomic_write_json(backup_path, existing)
+        backup_label = _safe_config_label(backup_path)
+
+    atomic_write_json(config_path, updated)
+    status = ai_status_payload(config_path)
+    return {
+        "status": "saved",
+        "message": "AI & OCR settings saved locally. API keys are never returned.",
+        "ai": status,
+        "config_path": _safe_config_label(config_path),
+        "backup_path": backup_label,
+        "secret_exposed": False,
+        "send_allowed": False,
+    }
+
+
+def test_ai_connection(config_path: Path = DEFAULT_AI_CONFIG) -> dict[str, Any]:
+    """Run an explicit, lightweight connectivity test against the configured AI provider."""
+    config = resolve_ai_config(config_path)
+    if not config.configured:
+        return {
+            "status": "unconfigured",
+            "provider": config.provider,
+            "model": config.model,
+            "thinking_level": config.thinking_level,
+            "elapsed_ms": 0,
+            "message": "AI provider key is not configured.",
+            "secret_exposed": False,
+            "send_allowed": False,
+        }
+
+    started = time.perf_counter()
+    if config.provider == "gemini":
+        api_key = resolve_gemini_api_key(config_path)
+        if not api_key:
+            return {
+                "status": "unconfigured",
+                "provider": "gemini",
+                "model": config.model,
+                "thinking_level": config.thinking_level,
+                "elapsed_ms": 0,
+                "message": "Gemini API key is not configured.",
+                "secret_exposed": False,
+                "send_allowed": False,
+            }
+        try:
+            body = {
+                "model": config.model,
+                "input": "Reply exactly with OK.",
+                "generation_config": {
+                    "thinking_level": normalize_gemini_thinking_level_for_model(
+                        "low", model=config.model, default=recommended_gemini_thinking_level(config.model)
+                    ),
+                    "max_output_tokens": 16,
+                },
+                "store": False,
+            }
+            with httpx.Client(timeout=30) as client:
+                response = client.post(
+                    GEMINI_INTERACTIONS_URL,
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                        "Api-Revision": GEMINI_API_REVISION,
+                    },
+                    json=body,
+                )
+                response.raise_for_status()
+                raw = response.json()
+            text = _extract_gemini_interaction_text(raw if isinstance(raw, dict) else {})
+            elapsed_ms = max(0, round((time.perf_counter() - started) * 1000))
+            if "OK" not in text.upper():
+                return {
+                    "status": "failed",
+                    "provider": "gemini",
+                    "model": config.model,
+                    "thinking_level": config.thinking_level,
+                    "elapsed_ms": elapsed_ms,
+                    "message": "Gemini connection test did not return OK.",
+                    "secret_exposed": False,
+                    "send_allowed": False,
+                }
+            return {
+                "status": "ok",
+                "provider": "gemini",
+                "model": config.model,
+                "thinking_level": config.thinking_level,
+                "elapsed_ms": elapsed_ms,
+                "message": f"Gemini ({config.model}) responded OK in {elapsed_ms} ms.",
+                "secret_exposed": False,
+                "send_allowed": False,
+            }
+        except Exception as exc:  # noqa: BLE001
+            elapsed_ms = max(0, round((time.perf_counter() - started) * 1000))
+            return {
+                "status": "failed",
+                "provider": "gemini",
+                "model": config.model,
+                "thinking_level": config.thinking_level,
+                "elapsed_ms": elapsed_ms,
+                "message": _failure_reason(exc, provider="gemini"),
+                "secret_exposed": False,
+                "send_allowed": False,
+            }
+
+    if OpenAI is None:
+        return {
+            "status": "unavailable",
+            "provider": "openai",
+            "model": config.model,
+            "thinking_level": "",
+            "elapsed_ms": 0,
+            "message": "The openai Python package is not installed.",
+            "secret_exposed": False,
+            "send_allowed": False,
+        }
+    api_key = resolve_openai_api_key(config_path)
+    if not api_key:
+        return {
+            "status": "unconfigured",
+            "provider": "openai",
+            "model": config.model,
+            "thinking_level": "",
+            "elapsed_ms": 0,
+            "message": "OpenAI API key is not configured.",
+            "secret_exposed": False,
+            "send_allowed": False,
+        }
+    try:
+        client = OpenAI(api_key=api_key, max_retries=0, timeout=30)
+        response = client.responses.create(
+            model=config.model,
+            input=[{"role": "user", "content": [{"type": "input_text", "text": "Reply exactly with OK."}]}],
+            max_output_tokens=16,
+            store=False,
+        )
+        text = _extract_output_text(response)
+        elapsed_ms = max(0, round((time.perf_counter() - started) * 1000))
+        if "OK" not in text.upper():
+            return {
+                "status": "failed",
+                "provider": "openai",
+                "model": config.model,
+                "thinking_level": "",
+                "elapsed_ms": elapsed_ms,
+                "message": "OpenAI connection test did not return OK.",
+                "secret_exposed": False,
+                "send_allowed": False,
+            }
+        return {
+            "status": "ok",
+            "provider": "openai",
+            "model": config.model,
+            "thinking_level": "",
+            "elapsed_ms": elapsed_ms,
+            "message": f"OpenAI ({config.model}) responded OK in {elapsed_ms} ms.",
+            "secret_exposed": False,
+            "send_allowed": False,
+        }
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = max(0, round((time.perf_counter() - started) * 1000))
+        return {
+            "status": "failed",
+            "provider": "openai",
+            "model": config.model,
+            "thinking_level": "",
+            "elapsed_ms": elapsed_ms,
+            "message": _failure_reason(exc, provider="openai"),
+            "secret_exposed": False,
+            "send_allowed": False,
+        }
 
 
 def text_is_weak_for_pdf_ocr(text: str) -> bool:
@@ -701,15 +1005,53 @@ def safe_decisions_usage_metadata(value: Any) -> dict[str, Any]:
     }
 
 
+_WIRE_IMAGE_MAX_EDGE = 2400
+_WIRE_IMAGE_MAX_BYTES = 1_500_000
+
+
+def _prepare_wire_image_bytes(content: bytes, mime: str) -> tuple[bytes, str]:
+    """Normalize EXIF orientation and bound huge camera uploads without mutating stored originals."""
+    if not content:
+        return content, mime
+    prev_max_pixels = Image.MAX_IMAGE_PIXELS
+    try:
+        Image.MAX_IMAGE_PIXELS = 250_000_000
+        with Image.open(BytesIO(content)) as opened:
+            exif_orient = int(opened.getexif().get(274, 1) or 1)
+            width, height = opened.size
+            oversized_dim = max(width, height) > _WIRE_IMAGE_MAX_EDGE
+            oversized_bytes = len(content) > _WIRE_IMAGE_MAX_BYTES
+            if exif_orient == 1 and not oversized_dim and not oversized_bytes:
+                return content, mime
+            work = ImageOps.exif_transpose(opened) if exif_orient != 1 else opened.copy()
+            w2, h2 = work.size
+            if max(w2, h2) > _WIRE_IMAGE_MAX_EDGE:
+                scale = _WIRE_IMAGE_MAX_EDGE / float(max(w2, h2))
+                work = work.resize((max(1, int(w2 * scale)), max(1, int(h2 * scale))), Image.Resampling.LANCZOS)
+            if work.mode != "RGB":
+                work = work.convert("RGB")
+            buf = BytesIO()
+            work.save(buf, format="JPEG", quality=88, optimize=True)
+            normalized = buf.getvalue()
+            if normalized:
+                return normalized, "image/jpeg"
+    except Exception:  # noqa: BLE001
+        return content, mime
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_max_pixels
+    return content, mime
+
+
 def _content_item_for_source(content: bytes, source_kind: str, filename: str, content_type: str) -> dict[str, Any]:
-    encoded = base64.b64encode(content).decode("ascii")
     if source_kind == "notification_pdf":
+        encoded = base64.b64encode(content).decode("ascii")
         return {
             "type": "input_file",
             "filename": filename or "source.pdf",
             "file_data": f"data:application/pdf;base64,{encoded}",
         }
     mime = _openai_image_mime_type(content, filename, content_type)
+    encoded = base64.b64encode(content).decode("ascii")
     return {
         "type": "input_image",
         "image_url": f"data:{mime};base64,{encoded}",
@@ -782,10 +1124,11 @@ def _gemini_content_items_for_source(
             "mime_type": "application/pdf",
         }]
     mime = _openai_image_mime_type(content, filename, content_type)
+    wire_bytes, wire_mime = _prepare_wire_image_bytes(content, mime)
     return [{
         "type": "image",
-        "data": base64.b64encode(content).decode("ascii"),
-        "mime_type": mime,
+        "data": base64.b64encode(wire_bytes).decode("ascii"),
+        "mime_type": wire_mime,
         "resolution": resolution,
     }]
 
@@ -1099,6 +1442,180 @@ def evaluate_source_decisions(
         }, usage_meta
 
 
+def _is_gemini_recitation_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        try:
+            body_text = (exc.response.text or "").lower()
+        except Exception:  # noqa: BLE001
+            body_text = ""
+        if "recitation" in body_text:
+            return True
+    return "recitation" in str(exc).lower()
+
+
+def _is_fatal_ai_stop_error(exc: Exception) -> bool:
+    """Return True for auth/quota blocks that must stop immediately without cloud or local fallback."""
+    name = type(exc).__name__
+    if name in {"AuthenticationError", "PermissionDeniedError"}:
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        status = exc.response.status_code
+        if status in {401, 403}:
+            return True
+        if status == 429:
+            try:
+                body_text = (exc.response.text or "").lower()
+            except Exception:  # noqa: BLE001
+                body_text = ""
+            if "free tier" in body_text and "limit: 0" in body_text:
+                return True
+    lowered = str(exc).lower()
+    return any(tok in lowered for tok in ("api_key_invalid", "api key not valid", "permission_denied", "unauthenticated"))
+
+
+def _recover_with_windows_local_ocr(
+    *,
+    content: bytes,
+    source_kind: str,
+    rendered_page_images: list[str] | None,
+    prior_attempts: list[dict[str, Any]],
+    trigger_reason: str,
+) -> dict[str, Any] | None:
+    """Zero-cost local Windows.Media.Ocr (pt-PT) fallback when cloud OCR hits recitation or transient failure."""
+    if not windows_ocr_available():
+        return None
+    image_blobs: list[bytes] = []
+    if source_kind == "notification_pdf" and rendered_page_images:
+        for path_text in rendered_page_images[:MAX_PDF_OCR_PAGES]:
+            try:
+                image_blobs.append(Path(path_text).read_bytes())
+            except OSError:
+                continue
+    elif source_kind == "photo":
+        image_blobs.append(content)
+    if not image_blobs:
+        return None
+
+    started = time.perf_counter()
+    page_texts: list[str] = []
+    last_reason = ""
+    for blob in image_blobs:
+        local = recognize_image_bytes_with_windows_ocr(blob, language="pt-PT")
+        if local.get("status") == "ok" and str(local.get("text") or "").strip():
+            page_texts.append(str(local["text"]).strip())
+        elif local.get("reason"):
+            last_reason = str(local["reason"])
+    elapsed_ms = max(0, round((time.perf_counter() - started) * 1000))
+    combined_text = normalize_ocr_portuguese_ordinals("\n\n".join(page_texts).strip())
+    attempt_entry = {
+        "provider": "windows_ocr",
+        "model": "Windows.Media.Ocr",
+        "thinking_level": "",
+        "status": "ok" if combined_text else "failed",
+        "reason": "" if combined_text else (last_reason or "empty_output"),
+        "elapsed_ms": elapsed_ms,
+    }
+    attempts = [*prior_attempts, attempt_entry]
+    if not combined_text:
+        return None
+
+    normalized = _normalize_ai_payload({
+        "raw_visible_text": combined_text,
+        "case_numbers": [],
+        "source_scope": "clear",
+        "incidental_background_text": "",
+        "fields": {},
+        "translation_indicators": [],
+        "warnings": [
+            f"Local Windows.Media.Ocr (pt-PT) fallback recovered visible text after cloud OCR ({trigger_reason}). "
+            "Review extracted case, date, and court details carefully."
+        ],
+    })
+    return {
+        "status": "ok",
+        "attempted": True,
+        "configured": True,
+        "fallback_used": True,
+        "reason": "",
+        "provider": "windows_ocr",
+        "model": "Windows.Media.Ocr",
+        "thinking_level": "",
+        "schema_name": "windows_media_ocr_pt_pt",
+        "prompt_version": AI_RECOVERY_PROMPT_VERSION,
+        "attempts": attempts,
+        "estimated_cost": estimate_usage_cost(provider="windows_ocr", model="Windows.Media.Ocr", usage=None),
+        **normalized,
+    }
+
+
+def _single_gemini_interaction_attempt(
+    *,
+    api_key: str,
+    model: str,
+    thinking_level: str,
+    timeout_seconds: int,
+    prompt: str,
+    context_text: str,
+    source_items: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any], Exception | None, bool, bool]:
+    """Run one Gemini Interactions call; returns (normalized_payload, usage_meta, exc, recitation_blocked, fatal_stop)."""
+    started_at = datetime.now(timezone.utc).isoformat()
+    started_clock = time.perf_counter()
+    data: dict[str, Any] | None = None
+    usage_metadata: dict[str, Any] = {}
+    request_body = {
+        "model": model,
+        "system_instruction": prompt,
+        "input": [
+            {"type": "text", "text": context_text},
+            *source_items,
+        ],
+        "generation_config": {
+            "thinking_level": thinking_level,
+            "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS,
+        },
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": AI_RECOVERY_RESPONSE_FORMAT["format"]["schema"],
+        },
+        "store": False,
+    }
+    try:
+        try:
+            with httpx.Client(timeout=timeout_seconds) as client:
+                response = client.post(
+                    GEMINI_INTERACTIONS_URL,
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                        "Api-Revision": GEMINI_API_REVISION,
+                    },
+                    json=request_body,
+                )
+                response.raise_for_status()
+                raw_json = response.json()
+                data = raw_json if isinstance(raw_json, dict) else {}
+        finally:
+            usage_metadata = safe_api_usage_metadata({
+                "requested_model": model,
+                "model": _metadata_field(data, "model"),
+                "response_id": _metadata_field(data, "id"),
+                "response_status": _metadata_field(data, "status"),
+                "service_tier": _metadata_field(data, "service_tier"),
+                "started_at": started_at,
+                "elapsed_ms": max(0, round((time.perf_counter() - started_clock) * 1000)),
+                "usage": _metadata_field(data, "usage"),
+            })
+        if (data or {}).get("status", "completed") != "completed":
+            raise ValueError("Incomplete provider extraction.")
+        text = _extract_gemini_interaction_text(data or {})
+        normalized = _normalize_ai_payload(_json_from_model_text(text))
+        return normalized, usage_metadata, None, False, False
+    except Exception as exc:  # noqa: BLE001
+        return None, usage_metadata, exc, _is_gemini_recitation_error(exc), _is_fatal_ai_stop_error(exc)
+
+
 def _recover_with_gemini_interactions(
     *,
     config: AIConfig,
@@ -1129,87 +1646,126 @@ def _recover_with_gemini_interactions(
             "warnings": [],
         }
 
-    provider_attempted = False
+    prompt = _prompt_for_source(source_kind, deterministic_text, source_metadata)
+    context_text = _source_context(deterministic_text, source_metadata)
+    source_items = _gemini_content_items_for_source(
+        content,
+        source_kind,
+        filename,
+        content_type,
+        rendered_page_images,
+        media_resolution=config.media_resolution,
+    )
+
+    candidate_specs: list[tuple[str, str]] = [(config.model, config.thinking_level)]
+    for fb_model in GEMINI_FALLBACK_MODELS:
+        if fb_model != config.model:
+            candidate_specs.append((fb_model, recommended_gemini_thinking_level(fb_model)))
+            break
+
+    attempts: list[dict[str, Any]] = []
     usage_metadata: dict[str, Any] = {}
-    data: dict[str, Any] | None = None
-    try:
-        prompt = _prompt_for_source(source_kind, deterministic_text, source_metadata)
-        source_items = _gemini_content_items_for_source(
-            content,
-            source_kind,
-            filename,
-            content_type,
-            rendered_page_images,
-            media_resolution=config.media_resolution,
+    normalized: dict[str, Any] | None = None
+    active_model = config.model
+    active_thinking = config.thinking_level
+    last_exc: Exception | None = None
+    recitation_blocked = False
+    fatal_stop = False
+
+    for idx, (attempt_model, attempt_thinking) in enumerate(candidate_specs):
+        norm, usage_meta, exc, is_recitation, is_fatal = _single_gemini_interaction_attempt(
+            api_key=api_key,
+            model=attempt_model,
+            thinking_level=attempt_thinking,
+            timeout_seconds=config.timeout_seconds,
+            prompt=prompt,
+            context_text=context_text,
+            source_items=source_items,
         )
-        request_body = {
-            "model": config.model,
-            "system_instruction": prompt,
-            "input": [
-                {"type": "text", "text": _source_context(deterministic_text, source_metadata)},
-                *source_items,
-            ],
-            "generation_config": {
-                "thinking_level": config.thinking_level,
-                "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS,
-            },
-            "response_format": {
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": AI_RECOVERY_RESPONSE_FORMAT["format"]["schema"],
-            },
-            "store": False,
-        }
-        started_at = datetime.now(timezone.utc).isoformat()
-        started_clock = time.perf_counter()
-        provider_attempted = True
-        try:
-            with httpx.Client(timeout=config.timeout_seconds) as client:
-                response = client.post(
-                    GEMINI_INTERACTIONS_URL,
-                    headers={
-                        "x-goog-api-key": api_key,
-                        "Content-Type": "application/json",
-                        "Api-Revision": GEMINI_API_REVISION,
-                    },
-                    json=request_body,
-                )
-                response.raise_for_status()
-                raw_json = response.json()
-                data = raw_json if isinstance(raw_json, dict) else {}
-        finally:
-            usage_metadata = safe_api_usage_metadata({
-                "requested_model": config.model,
-                "model": _metadata_field(data, "model"),
-                "response_id": _metadata_field(data, "id"),
-                "response_status": _metadata_field(data, "status"),
-                "service_tier": _metadata_field(data, "service_tier"),
-                "started_at": started_at,
-                "elapsed_ms": max(0, round((time.perf_counter() - started_clock) * 1000)),
-                "usage": _metadata_field(data, "usage"),
+        usage_metadata = usage_meta
+        active_model = attempt_model
+        active_thinking = attempt_thinking
+        if exc is None and norm is not None and norm.get("raw_visible_text"):
+            attempts.append({
+                "provider": "gemini",
+                "model": attempt_model,
+                "thinking_level": attempt_thinking,
+                "status": "ok",
+                "reason": "",
+                "elapsed_ms": usage_meta.get("elapsed_ms", 0),
             })
-        if (data or {}).get("status", "completed") != "completed":
-            raise ValueError("Incomplete provider extraction.")
-        text = _extract_gemini_interaction_text(data or {})
-        normalized = _normalize_ai_payload(_json_from_model_text(text))
-    except Exception as exc:  # noqa: BLE001
+            normalized = norm
+            break
+        if exc is None and norm is not None:
+            # Empty raw_visible_text: count as empty attempt and allow one fallback.
+            last_exc = ValueError("Gemini recovery returned no raw visible text.")
+            attempts.append({
+                "provider": "gemini",
+                "model": attempt_model,
+                "thinking_level": attempt_thinking,
+                "status": "empty",
+                "reason": "no_raw_visible_text",
+                "elapsed_ms": usage_meta.get("elapsed_ms", 0),
+            })
+            normalized = norm
+            continue
+
+        last_exc = exc
+        recitation_blocked = is_recitation
+        fatal_stop = is_fatal
+        attempts.append({
+            "provider": "gemini",
+            "model": attempt_model,
+            "thinking_level": attempt_thinking,
+            "status": "blocked_recitation" if is_recitation else ("fatal_stop" if is_fatal else "failed"),
+            "reason": "provider_recitation_blocked" if is_recitation else type(exc).__name__,
+            "elapsed_ms": usage_meta.get("elapsed_ms", 0),
+        })
+        if is_fatal or is_recitation:
+            # Recitation stops cloud resubmission immediately (never retry another cloud model).
+            break
+
+    if (normalized is None or not normalized.get("raw_visible_text")) and not fatal_stop and config.local_ocr_fallback_enabled:
+        trigger = "recitation filter" if recitation_blocked else "cloud fallback"
+        local_result = _recover_with_windows_local_ocr(
+            content=content,
+            source_kind=source_kind,
+            rendered_page_images=rendered_page_images,
+            prior_attempts=attempts,
+            trigger_reason=trigger,
+        )
+        if local_result is not None:
+            if usage_metadata:
+                local_result["api_usage"] = usage_metadata
+            return local_result
+
+    if last_exc is not None and (normalized is None or not normalized.get("raw_visible_text")):
+        reason = (
+            "AI reading was blocked by the provider recitation filter and local OCR fallback could not recover text."
+            if recitation_blocked
+            else _failure_reason(last_exc, provider="gemini")
+        )
         return {
             "status": "failed",
-            "attempted": provider_attempted,
+            "attempted": True,
             "configured": True,
-            "reason": _failure_reason(exc, provider="gemini"),
+            "fatal_stop": fatal_stop,
+            "reason": reason,
             "provider": "gemini",
-            "model": config.model,
-            "thinking_level": config.thinking_level,
+            "model": active_model,
+            "thinking_level": active_thinking,
             "schema_name": AI_RECOVERY_SCHEMA_NAME,
             "prompt_version": AI_RECOVERY_PROMPT_VERSION,
             "fields": {},
             "missing_fields": [],
             "translation_indicators": [],
             "warnings": [],
-            **({"api_usage": usage_metadata} if provider_attempted else {}),
+            "attempts": attempts,
+            "api_usage": usage_metadata,
+            "estimated_cost": estimate_usage_cost(provider="gemini", model=active_model, usage=usage_metadata),
         }
 
+    assert normalized is not None
     decisions: dict[str, Any] | None = None
     decisions_usage: dict[str, Any] | None = None
     if config.decisions_enabled:
@@ -1236,15 +1792,22 @@ def _recover_with_gemini_interactions(
             "configured": True,
             "reason": "Gemini recovery returned no raw visible text; fields were ignored.",
             "provider": "gemini",
-            "model": config.model,
-            "thinking_level": config.thinking_level,
+            "model": active_model,
+            "thinking_level": active_thinking,
             "fields": {},
             "schema_name": AI_RECOVERY_SCHEMA_NAME,
             "prompt_version": AI_RECOVERY_PROMPT_VERSION,
             "missing_fields": normalized["missing_fields"],
             "translation_indicators": normalized["translation_indicators"],
             "warnings": [*normalized["warnings"], "No raw visible text returned."],
+            "attempts": attempts,
             "api_usage": usage_metadata,
+            "estimated_cost": estimate_usage_cost(
+                provider="gemini",
+                model=active_model,
+                usage=usage_metadata,
+                decisions_usage=decisions_usage,
+            ),
         }
         if decisions is not None:
             result["decisions"] = decisions
@@ -1256,13 +1819,21 @@ def _recover_with_gemini_interactions(
         "status": "ok",
         "attempted": True,
         "configured": True,
+        "fallback_used": active_model != config.model,
         "reason": "",
         "provider": "gemini",
-        "model": config.model,
-        "thinking_level": config.thinking_level,
+        "model": active_model,
+        "thinking_level": active_thinking,
         "schema_name": AI_RECOVERY_SCHEMA_NAME,
         "prompt_version": AI_RECOVERY_PROMPT_VERSION,
+        "attempts": attempts,
         "api_usage": usage_metadata,
+        "estimated_cost": estimate_usage_cost(
+            provider="gemini",
+            model=active_model,
+            usage=usage_metadata,
+            decisions_usage=decisions_usage,
+        ),
         **normalized,
     }
     if decisions is not None:
@@ -1424,6 +1995,7 @@ def _recover_with_openai(
         "schema_name": AI_RECOVERY_SCHEMA_NAME,
         "prompt_version": AI_RECOVERY_PROMPT_VERSION,
         "api_usage": usage_metadata,
+        "estimated_cost": estimate_usage_cost(provider="openai", model=config.model, usage=usage_metadata),
         **normalized,
     }
 

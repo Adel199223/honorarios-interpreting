@@ -33,6 +33,7 @@ PUBLIC_TEST_FILES = frozenset({
     'test_early_duplicates.py', 'test_camera_folder.py', 'test_camera_picker_ui.py',
     'test_gmail_sent_sync.py', 'test_gmail_sent_sync_api.py', 'test_gmail_sent_sync_ui.py',
     'test_retained_draft_warnings.py',
+    'test_ocr_and_bootstrap.py',
 })
 PUBLIC_EVALUATION_FILES = frozenset({'examples/source-quality-cases.json'})
 

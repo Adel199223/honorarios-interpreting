@@ -11,7 +11,8 @@
     "test_claim_options_ui.py",
     "test_email_routing.py",
     "test_email_routing_ui.py",
-    "test_source_email_groups.py"
+    "test_source_email_groups.py",
+    "test_ocr_and_bootstrap.py"
   ],
   "intake": [
     "test_intake_rules.py",
@@ -32,7 +33,8 @@
     "test_gnr_city_default.py",
     "test_early_duplicates.py",
     "test_confirmed_locations.py",
-    "test_confirmed_location_integration.py"
+    "test_confirmed_location_integration.py",
+    "test_ocr_and_bootstrap.py"
   ],
   "quality": [
     "test_source_decisions.py",
@@ -70,7 +72,8 @@
     "test_email_routing_ui.py",
     "test_camera_folder.py",
     "test_camera_picker_ui.py",
-    "test_gmail_sent_sync_ui.py"
+    "test_gmail_sent_sync_ui.py",
+    "test_ocr_and_bootstrap.py"
   ],
   "package": [
     "test_dev_environment.py",
@@ -81,7 +84,8 @@
   ],
   "integration": [
     "test_public_adapter.py",
-    "test_local_backup.py"
+    "test_local_backup.py",
+    "test_ocr_and_bootstrap.py"
   ],
   "full": [
     "test_public_candidate_smoke.py",
@@ -127,6 +131,7 @@
     "test_gmail_sent_sync_ui.py",
     "test_retained_draft_warnings.py",
     "test_confirmed_locations.py",
-    "test_confirmed_location_integration.py"
+    "test_confirmed_location_integration.py",
+    "test_ocr_and_bootstrap.py"
   ]
 }

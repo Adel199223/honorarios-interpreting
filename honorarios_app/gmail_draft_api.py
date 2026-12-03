@@ -6,6 +6,8 @@ import json
 import mimetypes
 import os
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -32,6 +34,10 @@ DEFAULT_GMAIL_TOKEN_PATH = "config/gmail-token.local.json"
 SAFE_GMAIL_CONFIG_LABEL = "config/gmail.local.json"
 SAFE_GMAIL_EXAMPLE_LABEL = "config/gmail.example.json"
 GMAIL_REAUTHORIZE_MESSAGE = "Gmail authorization needs reconnecting. Use Manual Draft Handoff or reconnect Gmail."
+GMAIL_AUTH_READY_TTL_SECONDS = 60.0
+GMAIL_AUTH_FAILED_TTL_SECONDS = 15.0
+_GMAIL_AUTH_LOCK = threading.Lock()
+_GMAIL_AUTH_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 class GmailAuthorizationRequired(IntakeError):
@@ -293,6 +299,7 @@ def save_gmail_local_config(payload: dict[str, Any], config_path: Path) -> dict[
         "redirect_uri": redirect_uri,
         "token_path": token_path,
     })
+    invalidate_gmail_auth_cache(config_path)
     status = gmail_status_payload(config_path)
     return {
         "status": "saved",
@@ -400,6 +407,8 @@ def gmail_status_payload(config_path: Path) -> dict[str, Any]:
             "scope": GMAIL_COMPOSE_SCOPE,
             "configured": True,
             "connected": True,
+            "auth_state": "ready",
+            "reconnect_recommended": False,
             "draft_create_ready": True,
             "manual_handoff_ready": True,
             "recommended_mode": "gmail_api",
@@ -447,6 +456,11 @@ def gmail_status_payload(config_path: Path) -> dict[str, Any]:
     reauthorization_required = bool(token_store_present and _authorization_rejected(config, token))
     connected = bool(configured and token_store_present and (access_token_present or refresh_token_present) and not reauthorization_required)
     compose_ready = connected and bool(_granted_scopes(token) & {GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE, "https://mail.google.com/"})
+    auth_state = (
+        "expired" if reauthorization_required
+        else "ready" if compose_ready
+        else "unconfigured"
+    )
     recommended_mode = "gmail_api" if compose_ready else "manual_handoff"
     setup = gmail_setup_payload(
         config_path=config_path,
@@ -464,6 +478,8 @@ def gmail_status_payload(config_path: Path) -> dict[str, Any]:
         "configured": configured,
         "connected": connected,
         "reauthorization_required": reauthorization_required,
+        "auth_state": auth_state,
+        "reconnect_recommended": reauthorization_required,
         "draft_create_ready": compose_ready,
         "manual_handoff_ready": True,
         "recommended_mode": recommended_mode,
@@ -602,6 +618,7 @@ def gmail_oauth_callback(*, code: str, state: str, config_path: Path, error: str
                     'detected_at': datetime.now(timezone.utc).isoformat()})
             except OSError:
                 raise IntakeError('Gmail authorization succeeded, but its saved authorization status could not be updated. Preserve your PDF and use Manual Draft Handoff while local storage is repaired.') from None
+    invalidate_gmail_auth_cache(config_path)
     return {
         "status": "connected",
         "provider": "gmail_api",
@@ -618,6 +635,127 @@ def gmail_access_token(config_path: Path) -> tuple[str, dict[str, Any]]:
     config = gmail_config(config_path)
     with state_file_lock(config["token_path"].with_suffix(".oauth.lock")):
         return _gmail_access_token_unlocked(config_path)
+
+
+def invalidate_gmail_auth_cache(config_path: Path | None = None) -> None:
+    """Clear TTL-cached live Gmail authentication probe entries."""
+    with _GMAIL_AUTH_LOCK:
+        if config_path is None:
+            _GMAIL_AUTH_CACHE.clear()
+            return
+        token_key = str(gmail_config(config_path)["token_path"].resolve()).lower()
+        for key in list(_GMAIL_AUTH_CACHE):
+            if key[0] == token_key:
+                _GMAIL_AUTH_CACHE.pop(key, None)
+
+
+def probe_gmail_live_auth(config_path: Path, *, force_refresh: bool = False) -> dict[str, Any]:
+    """Run a TTL-cached, read-only Gmail auth probe without ever sending or modifying Gmail."""
+    checked_at = datetime.now(timezone.utc).isoformat()
+    if fake_gmail_draft_api_enabled():
+        status = gmail_status_payload(config_path)
+        return {
+            **status,
+            "auth_state": "ready",
+            "reconnect_recommended": False,
+            "cached": False,
+            "checked_at": checked_at,
+            "read_only": True,
+            "draft_only": True,
+            "send_allowed": False,
+        }
+
+    status = gmail_status_payload(config_path)
+    if not status.get("configured") or not status.get("token_store_present") or not (
+        status.get("access_token_present") or status.get("refresh_token_present")
+    ):
+        return {
+            **status,
+            "auth_state": "unconfigured",
+            "reconnect_recommended": False,
+            "cached": False,
+            "checked_at": checked_at,
+            "read_only": True,
+            "draft_only": True,
+            "send_allowed": False,
+        }
+    if status.get("reauthorization_required"):
+        return {
+            **status,
+            "auth_state": "expired",
+            "reconnect_recommended": True,
+            "cached": False,
+            "checked_at": checked_at,
+            "read_only": True,
+            "draft_only": True,
+            "send_allowed": False,
+        }
+
+    config = gmail_config(config_path)
+    token = read_gmail_token(config["token_path"])
+    revision = _credential_revision(config, token)
+    cache_key = (str(config["token_path"].resolve()).lower(), revision)
+    now_mono = time.monotonic()
+    if not force_refresh:
+        with _GMAIL_AUTH_LOCK:
+            cached_entry = _GMAIL_AUTH_CACHE.get(cache_key)
+            if cached_entry and cached_entry["expires_at"] > now_mono:
+                return {**status, **cached_entry["payload"], "cached": True}
+
+    auth_state = "ready"
+    reconnect_recommended = False
+    message = "Gmail authentication is active and ready for draft-only operations."
+    try:
+        access_token, latest_token = gmail_access_token(config_path)
+        granted = _granted_scopes(latest_token)
+        if granted & {GMAIL_READONLY_SCOPE, GMAIL_MODIFY_SCOPE, "https://mail.google.com/"}:
+            with httpx.Client(timeout=8) as client:
+                resp = client.get(
+                    "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                if resp.status_code == 401:
+                    try:
+                        _write_authorization_rejection(config, _credential_revision(config, latest_token))
+                    except OSError:
+                        pass
+                    auth_state = "expired"
+                    reconnect_recommended = True
+                    message = GMAIL_REAUTHORIZE_MESSAGE
+                elif resp.status_code >= 500:
+                    auth_state = "degraded"
+                    message = "Gmail verification could not reach Google right now; existing credentials are preserved."
+                else:
+                    resp.raise_for_status()
+    except GmailAuthorizationRequired:
+        auth_state = "expired"
+        reconnect_recommended = True
+        message = GMAIL_REAUTHORIZE_MESSAGE
+    except IntakeError as exc:
+        auth_state = "unconfigured"
+        message = str(exc)
+    except (httpx.HTTPError, ValueError, TypeError):
+        auth_state = "degraded"
+        message = "Gmail verification could not complete; existing credentials are preserved."
+
+    refreshed_status = gmail_status_payload(config_path)
+    ttl = GMAIL_AUTH_READY_TTL_SECONDS if auth_state == "ready" else GMAIL_AUTH_FAILED_TTL_SECONDS
+    probe_fields = {
+        "auth_state": auth_state,
+        "reconnect_recommended": reconnect_recommended,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "message": message,
+        "read_only": True,
+        "draft_only": True,
+        "send_allowed": False,
+    }
+    latest_revision = _credential_revision(config, read_gmail_token(config["token_path"]))
+    with _GMAIL_AUTH_LOCK:
+        _GMAIL_AUTH_CACHE[(str(config["token_path"].resolve()).lower(), latest_revision)] = {
+            "expires_at": time.monotonic() + ttl,
+            "payload": probe_fields,
+        }
+    return {**refreshed_status, **probe_fields, "cached": False}
 
 
 def _gmail_access_token_unlocked(config_path: Path) -> tuple[str, dict[str, Any]]:

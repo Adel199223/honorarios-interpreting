@@ -533,3 +533,10 @@ export function duplicateSourceCaseIndices(candidates = []) {
 export { workspaceInputCopy, workspaceReviewEvidence, workspaceDraftSnapshot, workspaceDraftHasWork,
   workspaceDraftStorageKey, readWorkspaceDraft, writeWorkspaceDraft } from "./workspace_draft.js";
 export { createCameraPicker, createCameraThumbnailGrid } from "./camera_picker.js";
+export { setBusy, runWithBusy, createActiveProgressController } from "./busy_ui.js";
+export {
+  deriveGmailRecoveryBanner,
+  formatAiStatusPresentation,
+  formatAiUsageCostLine,
+  buildPreparedDraftPreview,
+} from "./gmail_auth_presentation.js";

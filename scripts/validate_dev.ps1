@@ -25,7 +25,9 @@ try {
     if (($actualExport -replace "`r`n", "`n") -ne ($expectedExport -replace "`r`n", "`n")) { throw 'requirements.txt does not match the tracked lock export.' }
     Invoke-Check $pythonExe @('scripts/check_project_docs.py')
     Invoke-Check node @('--check', 'honorarios_app/static/app.js')
+    Invoke-Check node @('--check', 'honorarios_app/static/busy_ui.js')
     Invoke-Check node @('--check', 'honorarios_app/static/camera_picker.js')
+    Invoke-Check node @('--check', 'honorarios_app/static/gmail_auth_presentation.js')
     Invoke-Check node @('--check', 'honorarios_app/static/review_guidance.js')
     Invoke-Check node @('--check', 'honorarios_app/static/workspace_draft.js')
     Invoke-Check node @('--check', 'scripts/browser_iab_smoke.mjs')

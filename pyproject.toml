@@ -47,7 +47,7 @@ honorarios-web = "honorarios_app.web:main"
 packages = ["honorarios_app", "scripts"]
 
 [tool.setuptools.package-data]
-honorarios_app = ["templates/*.html", "pdf_templates/*.html", "static/*.css", "static/*.js"]
+honorarios_app = ["templates/*.html", "pdf_templates/*.html", "static/*.css", "static/*.js", "*.ps1"]
 scripts = ["*.mjs"]
 
 [tool.pytest.ini_options]

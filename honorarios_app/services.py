@@ -90,9 +90,11 @@ from scripts.entity_rules import build_service_place_clause, classify_entity_typ
 from scripts.source_parsing import explicit_service_places, ministerio_publico_venue_evidence, service_date_evidence
 from scripts.source_classification import classify_source_work, detect_translation_source, format_translation_rejection, source_scope_fingerprint
 
+from .ai_pricing import estimate_usage_cost
 from .ai_recovery import (MAX_PDF_OCR_PAGES, ai_status_payload, recover_source_with_openai,
-                          resolve_openai_config, safe_api_usage_metadata, safe_decisions_usage_metadata,
-                          should_attempt_ai_recovery, text_is_weak_for_pdf_ocr)
+                          resolve_ai_config, resolve_openai_config, safe_api_usage_metadata,
+                          safe_decisions_usage_metadata, save_ai_local_config,
+                          should_attempt_ai_recovery, test_ai_connection, text_is_weak_for_pdf_ocr)
 from .source_cases import (source_case_rows, valid_source_case, documentary_case_references,
                            documentary_case_role_error)
 from .source_history import (completed_fee_source_identity, source_history_exception_fingerprint,
@@ -111,6 +113,7 @@ from .gmail_draft_api import (
     gmail_oauth_start,
     gmail_status_payload,
     gmail_sent_read_ready,
+    probe_gmail_live_auth,
     save_gmail_local_config,
     verify_gmail_draft_exists,
 )
@@ -2023,16 +2026,28 @@ def record_source_api_usage(
     receipt_id = secrets.token_hex(16)
     receipt_path = stored_path.with_name(f"{stored_path.name}.{receipt_id}.api-usage.json")
     status = result.get("status")
+    provider = result.get("provider") if result.get("provider") in {"gemini", "openai", "windows_ocr"} else "openai"
+    decisions_usage = (
+        safe_decisions_usage_metadata(result["decisions_usage"])
+        if isinstance(result.get("decisions_usage"), dict)
+        else None
+    )
+    estimated_cost = result.get("estimated_cost") if isinstance(result.get("estimated_cost"), dict) else estimate_usage_cost(
+        provider=provider,
+        model=str(result.get("model") or result["api_usage"].get("model") or result["api_usage"].get("requested_model") or "") or None,
+        usage=result["api_usage"],
+        decisions_usage=decisions_usage,
+    )
     receipt = {
         "schema_version": 1,
         "receipt_id": receipt_id,
-        "provider": result.get("provider") if result.get("provider") in {"gemini", "openai"} else "openai",
+        "provider": provider,
         "attempted": True,
         "recovery_status": status if isinstance(status, str) and status in {"ok", "failed"} else "unknown",
         "source": {"filename": safe_upload_filename(filename), "sha256": source_sha256, "kind": source_kind},
         "api_usage": result["api_usage"],
-        **({"decisions_usage": safe_decisions_usage_metadata(result["decisions_usage"])}
-           if isinstance(result.get("decisions_usage"), dict) else {}),
+        **({"decisions_usage": decisions_usage} if decisions_usage is not None else {}),
+        "estimated_cost": estimated_cost,
         "send_allowed": False,
     }
     try:
@@ -2075,6 +2090,7 @@ def recover_source_upload(
 
     extracted_text = ""
     metadata: dict[str, Any] = {}
+    photo_preferences: dict[str, Any] = {}
     if source_kind == "notification_pdf":
         extracted_text, page_count, unread_pages = _pdf_text_and_page_count(content)
         metadata["pdf_page_count"] = page_count
@@ -2125,10 +2141,20 @@ def recover_source_upload(
     unread_pdf_pages = metadata.get("pdf_pages_without_useful_text") or []
     pdf_image_review_enabled = False
     if source_kind == "notification_pdf":
-        config = resolve_openai_config(paths.ai_config)
+        config = resolve_ai_config(paths.ai_config)
         pdf_image_review_enabled = bool(config.configured and config.package_available and should_attempt_ai_recovery(
             source_kind, ai_recovery_mode, extracted_text, unread_pdf_pages=bool(unread_pdf_pages)))
-    if source_kind == "notification_pdf" and (unread_pdf_pages or (pdf_image_review_enabled and text_is_weak_for_pdf_ocr(extracted_text))):
+    rendered_ocr_needed = bool(unread_pdf_pages) or (
+        pdf_image_review_enabled and len(extracted_text.strip()) < 80
+    )
+    weak_short_pdf = bool(
+        not unread_pdf_pages
+        and len(extracted_text.strip()) >= 80
+        and pdf_image_review_enabled
+        and text_is_weak_for_pdf_ocr(extracted_text)
+        and metadata["pdf_page_count"] <= MAX_PDF_OCR_PAGES
+    )
+    if source_kind == "notification_pdf" and (rendered_ocr_needed or weak_short_pdf):
         if metadata['pdf_page_count'] > MAX_PDF_OCR_PAGES:
             raise IntakeError(
                 f"This notification has {metadata['pdf_page_count']} pages and needs image review, which covers only the first {MAX_PDF_OCR_PAGES} pages. "
@@ -2185,6 +2211,8 @@ def recover_source_upload(
         profiles=profiles,
     )
     capture_city_profile_venue: dict[str, Any] = {}
+    court_directory = read_json_list(paths.court_emails)
+    gps_city_match: dict[str, Any] = {"status": "disabled"}
     if source_kind == 'photo':
         gps_city_match = match_verified_gps_city(metadata, photo_preferences)
         if gps_city_match['status'] != 'disabled':
@@ -2192,7 +2220,7 @@ def recover_source_upload(
         profile_decision, capture_city_profile_venue = _capture_city_gnr_profile(
             profile_decision, source_text=combine_text_parts(extracted_text, str(ai_recovery.get('raw_visible_text') or '')),
             digest=digest, metadata=metadata, ai_recovery=ai_recovery, preferences=photo_preferences,
-            profiles=profiles, directory=read_json_list(paths.court_emails))
+            profiles=profiles, directory=court_directory)
     candidate = build_partial_intake_from_profile(
         profile_name=str(profile_decision.get("profile_key") or ""),
         source_kind=source_kind,
@@ -2229,9 +2257,7 @@ def recover_source_upload(
     if source_kind == 'photo':
         # Keep private verified areas and their citations local. This derived
         # evidence is added only after the existing source-recovery boundary.
-        gps_city_match = match_verified_gps_city(metadata, photo_preferences)
         if gps_city_match['status'] != 'disabled':
-            metadata['gps_city_match'] = gps_city_match
             gps_warning = {
                 'invalid_configuration': 'The saved GPS area list is invalid. Enter the capture city; no area from that list was used.',
                 'invalid_gps': 'The original GPS coordinates are invalid. Enter the capture city; no GPS area was used.',
@@ -2249,9 +2275,11 @@ def recover_source_upload(
                       if source_kind == 'photo' else {})
     agency_before_photo_defaults = (candidate.get('service_entity'), candidate.get('service_entity_type'))
     transport_before_photo_defaults = copy.deepcopy(candidate.get('transport') or {})
+    if not photo_preferences:
+        photo_preferences = load_photo_defaults(paths.ai_config)
     apply_photo_defaults(
-        candidate, preferences=load_photo_defaults(paths.ai_config), metadata=metadata,
-        ai_recovery=ai_recovery, directory=read_json_list(paths.court_emails),
+        candidate, preferences=photo_preferences, metadata=metadata,
+        ai_recovery=ai_recovery, directory=court_directory,
         explicit_profile=profile_decision.get('mode') == 'explicit_profile' or bool(capture_city_profile_venue),
     )
     if (source_kind == 'photo' and not venue_proposal
@@ -2325,7 +2353,7 @@ def recover_source_upload(
         # with one of them. Keep both in evidence and require an explicit date.
         candidate['service_date'] = ''
         candidate['photo_metadata_date_requires_confirmation'] = True
-    apply_saved_court_label(candidate, load_photo_defaults(paths.ai_config),
+    apply_saved_court_label(candidate, photo_preferences,
                            explicit_profile=profile_decision.get('mode') == 'explicit_profile')
     if (
         str(candidate.get("photo_metadata_date") or "").strip()
@@ -3268,6 +3296,8 @@ def legalpdf_adapter_contract(paths: AppPaths) -> dict[str, Any]:
         "purpose": "Stable read-only contract for a future LegalPDF Translate caller to use this standalone honorários workflow without copying internals.",
         "documentation": "docs/legalpdf-adapter-contract.md",
         "standalone_app": "LegalPDF Honorários",
+        "bootstrap_endpoint": "/api/bootstrap",
+        "mountable_router": "honorarios_app.router:build_honorarios_api_router",
         "legalpdf_write_allowed": False,
         "write_allowed": False,
         "send_allowed": False,
@@ -6416,6 +6446,18 @@ def apply_legalpdf_personal_profile_import(payload: dict[str, Any], paths: AppPa
 
 def gmail_api_status(paths: AppPaths) -> dict[str, Any]:
     return gmail_status_payload(paths.gmail_config)
+
+
+def gmail_api_auth_status(paths: AppPaths, *, force_refresh: bool = False) -> dict[str, Any]:
+    return probe_gmail_live_auth(paths.gmail_config, force_refresh=force_refresh)
+
+
+def ai_config_save(payload: dict[str, Any], paths: AppPaths) -> dict[str, Any]:
+    return save_ai_local_config(payload, paths.ai_config)
+
+
+def ai_connection_test(paths: AppPaths) -> dict[str, Any]:
+    return test_ai_connection(paths.ai_config)
 
 
 def gmail_api_config_save(payload: dict[str, Any], paths: AppPaths) -> dict[str, Any]:

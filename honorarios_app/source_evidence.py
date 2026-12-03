@@ -180,7 +180,10 @@ def _values_match(left: Any, right: Any) -> bool:
 
 
 def _ai_ocr_source(ai_recovery: dict[str, Any] | None, *, with_photo_metadata: bool = False) -> str:
-    is_gemini = isinstance(ai_recovery, dict) and ai_recovery.get("provider") == "gemini"
+    provider = str(ai_recovery.get("provider") or "").strip().lower() if isinstance(ai_recovery, dict) else ""
+    if provider == "windows_ocr":
+        return "windows_ocr_and_photo_metadata" if with_photo_metadata else "windows_ocr"
+    is_gemini = provider == "gemini"
     if with_photo_metadata:
         return "gemini_and_photo_metadata" if is_gemini else "openai_and_photo_metadata"
     return "gemini_ocr" if is_gemini else "openai_ocr"
@@ -766,6 +769,15 @@ def build_source_attention(
                 "review",
                 "AI missed critical fields",
                 "Still missing from the candidate: " + ", ".join(critical_missing),
+            ))
+        if isinstance(ai_recovery, dict) and ai_recovery.get("fallback_used"):
+            fb_provider = str(ai_recovery.get("provider") or "fallback")
+            fb_model = str(ai_recovery.get("model") or fb_provider)
+            flags.append(_attention_flag(
+                "ocr_fallback_used",
+                "review",
+                "OCR fallback recovered text",
+                f"Recovered via {fb_model} ({fb_provider}). Verify extracted case, date, and court details carefully.",
             ))
 
     decisions_info = ai_recovery.get("decisions") if isinstance(ai_recovery, dict) else None

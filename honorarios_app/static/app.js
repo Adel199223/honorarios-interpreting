@@ -34,7 +34,9 @@ import {
   sourceTravelGroupId,
   sourceCasesMatchSharedTravelChoice,
   workspaceInputCopy, workspaceDraftSnapshot, workspaceDraftHasWork, workspaceDraftStorageKey,
-  readWorkspaceDraft, writeWorkspaceDraft, createCameraPicker, createCameraThumbnailGrid
+  readWorkspaceDraft, writeWorkspaceDraft, createCameraPicker, createCameraThumbnailGrid,
+  setBusy, runWithBusy, createActiveProgressController,
+  deriveGmailRecoveryBanner, formatAiStatusPresentation, formatAiUsageCostLine, buildPreparedDraftPreview
 } from "./review_guidance.js";
 
 const state = {
@@ -79,10 +81,15 @@ const state = {
   legalPdfPersonalProfileImportPreview: null,
   backupStatus: null,
   historyStatusFilter: "all",
+  historySearchQuery: "",
   historyDraftArchivePending: false,
   historyDraftArchiveConfirmation: null,
   currentNextSafeAction: null,
   currentPersonalProfile: null,
+  buildIdentity: null,
+  cameraStatus: null,
+  diagnosticsLoaded: false,
+  applyHistoryLoaded: false,
   gmailCreateInFlight: false,
   gmailCreateRequestId: 0,
   gmailCreateCompletedPayload: "",
@@ -95,6 +102,19 @@ const state = {
     message: "",
   },
 };
+
+let _activeProgressController = null;
+function getActiveProgress() {
+  if (!_activeProgressController) {
+    _activeProgressController = createActiveProgressController({
+      rootEl: $("#honorarios-active-progress-bar"),
+      labelEl: $("#active-progress-label"),
+      detailEl: $("#active-progress-detail"),
+      pillEl: $("#active-progress-pill"),
+    });
+  }
+  return _activeProgressController;
+}
 
 function currentWorkspaceDraft() {
   return workspaceDraftSnapshot(state, { answers: $("#home-numbered-answers")?.value || $("#numbered-answers")?.value || "",
@@ -723,6 +743,7 @@ function clearPreparedArtifacts(reason = "stale prepared result") {
     gmailVerifyResult.textContent = "";
   }
   renderManualHandoffPacket(null);
+  renderPreparedDraftPreview(null);
   renderDraftLifecycle(null);
   renderNextSafeAction(null);
   const message = String(reason || "").trim();
@@ -766,10 +787,25 @@ function filterHistoryRecords(records, defaultStatus = "") {
 
 function indexedHistoryRecords(records, defaultStatus = "") {
   const filter = state.historyStatusFilter || "all";
+  const query = String(state.historySearchQuery || "").trim().toLowerCase();
   const values = Array.isArray(records) ? records : [];
   return values
     .map((item, index) => ({ item, index }))
     .filter(({ item }) => filter === "all" || historyRecordStatus(item, defaultStatus) === filter)
+    .filter(({ item }) => {
+      if (!query) return true;
+      const haystack = [
+        item.case_number,
+        item.service_date,
+        item.payment_entity,
+        item.service_place,
+        item.draft_id,
+        item.recipient,
+        item.pdf,
+        item.notes,
+      ].filter(Boolean).join(" ").toLowerCase();
+      return haystack.includes(query);
+    })
     .reverse();
 }
 
@@ -2967,11 +3003,13 @@ function renderAiRecovery(aiRecovery) {
   if (typeof decisionAnswers.is_already_handled_police_fee_form?.noul === "number") decisionParts.push(`police_form=${decisionAnswers.is_already_handled_police_fee_form.noul.toFixed(2)}`);
   if (typeof decisionAnswers.is_psp_pac_procedure?.noul === "number") decisionParts.push(`psp_pac=${decisionAnswers.is_psp_pac_procedure.noul.toFixed(2)}`);
   if (typeof decisionAnswers.source_legibility?.score === "number") decisionParts.push(`legibility=${decisionAnswers.source_legibility.score.toFixed(2)}/2`);
+  const usageCostLine = formatAiUsageCostLine(aiRecovery);
   body.innerHTML = `
     <div class="source-evidence-list ai-recovery-list">
       <div><span>Provider</span><code>${escapeHtml(aiRecovery.provider || "gemini")}</code></div>
       <div><span>Model</span><code>${escapeHtml(aiRecovery.model || "")}</code></div>
       ${thinkingLevel ? `<div><span>Thinking level</span><code>${escapeHtml(thinkingLevel)}</code></div>` : ""}
+      ${usageCostLine ? `<div><span>Usage / est. cost</span><code>${escapeHtml(usageCostLine)}</code></div>` : ""}
       <div><span>Schema</span><code>${escapeHtml(aiRecovery.schema_name || "")}</code></div>
       <div><span>Prompt version</span><code>${escapeHtml(aiRecovery.prompt_version || "")}</code></div>
       <div><span>Attempted</span><strong>${aiRecovery.attempted ? "yes" : "no"}</strong></div>
@@ -3340,6 +3378,8 @@ async function uploadSource(sourceKind, options = {}) {
   const fileKey = JSON.stringify([sourceKind, file.name, file.size, file.lastModified, file.type]);
   state.sourceRecoveryKeys.add(fileKey);
   syncSourceRecoveryGates();
+  const progress = typeof getActiveProgress === "function" ? getActiveProgress() : null;
+  progress?.start("Reading source document...", file.name || sourceKind);
   try {
     state.currentReviewOrigin = "source";
     clearPreparedArtifacts("source changed");
@@ -3383,6 +3423,7 @@ async function uploadSource(sourceKind, options = {}) {
     focusHomeReviewCard();
     return data;
   } finally {
+    progress?.stop();
     state.sourceRecoveryKeys.delete(fileKey);
     if (state.sourceUploadPending?.fileKey === fileKey) state.sourceUploadPending = null;
     syncSourceRecoveryGates();
@@ -3494,6 +3535,45 @@ function bindSourceDropZone() {
   });
 }
 
+function applyBootstrapPayload(data) {
+  if (!data || typeof data !== "object") return;
+  if (data.reference) {
+    state.reference = data.reference;
+    renderReference();
+  }
+  state.aiStatus = data.ai || data.reference?.ai || null;
+  state.gmailStatus = data.gmail || data.reference?.gmail?.api || null;
+  state.backupStatus = data.backup || data.reference?.backup || null;
+  state.googlePhotosStatus = data.google_photos || null;
+  state.cameraStatus = data.camera || null;
+  state.buildIdentity = data.build_identity || null;
+  renderAiStatus(state.aiStatus);
+  renderGmailStatus(state.gmailStatus);
+  renderBackupStatus(state.backupStatus);
+  if (state.googlePhotosStatus) renderGooglePhotosStatus(state.googlePhotosStatus);
+  renderBuildIdentity(state.buildIdentity);
+  initializeWorkspaceDraft(state.reference?.workspace_id);
+  syncHistoryDraftArchiveGates();
+  if (state.activePanel === "history") syncGmailSentStatus();
+}
+
+async function loadBootstrap() {
+  try {
+    const data = await requestJson("/api/bootstrap");
+    applyBootstrapPayload(data);
+    return data;
+  } catch (_error) {
+    await loadReference();
+    await Promise.allSettled([
+      loadAiStatus(),
+      loadGooglePhotosStatus(),
+      loadGmailStatus(),
+      loadBackupStatus(),
+    ]);
+    return null;
+  }
+}
+
 async function loadReference() {
   state.reference = await requestJson("/api/reference");
   state.aiStatus = state.reference?.ai || null;
@@ -3581,6 +3661,7 @@ function renderDiagnosticsStatus(data) {
 
 async function loadDiagnosticsStatus() {
   state.diagnosticsStatus = await requestJson("/api/diagnostics/status");
+  state.diagnosticsLoaded = true;
   renderDiagnosticsStatus(state.diagnosticsStatus);
   return state.diagnosticsStatus;
 }
@@ -3628,30 +3709,116 @@ function renderGooglePhotosPickerResult(data, kind = "info") {
   `;
 }
 
+function renderBuildIdentity(identity) {
+  const summary = $("#build-identity-summary");
+  const pill = $("#build-identity-pill");
+  if (!summary || !pill) return;
+  const data = identity && typeof identity === "object" ? identity : {};
+  const branch = String(data.branch || "").trim();
+  const sha = String(data.short_sha || "").trim();
+  const asset = String(data.asset_version || "").trim();
+  const parts = [];
+  if (branch) parts.push(`branch: ${branch}`);
+  if (sha) parts.push(`commit: ${sha}`);
+  if (asset) parts.push(`assets: ${asset}`);
+  summary.textContent = parts.length ? parts.join(" · ") : "Local runtime build";
+  pill.textContent = sha || (asset ? asset.slice(0, 7) : "local");
+  pill.className = "status-chip info";
+}
+
 function renderAiStatus(data) {
   const summary = $("#ai-status-summary");
   const pill = $("#ai-status-pill");
-  if (!summary || !pill) return;
-  const provider = data?.provider || "gemini";
-  const configured = Boolean(data?.configured);
-  const keyConfigured = Boolean(data?.key_configured);
-  pill.textContent = configured ? "ready" : keyConfigured ? "install needed" : "key missing";
-  pill.className = `status-chip ${configured ? "ready" : "blocked"}`;
-  if (configured) {
-    if (provider === "gemini") {
-      const thinkingPart = data?.thinking_level ? `, ${data.thinking_level} thinking` : "";
-      const decisionsPart = data?.decisions_enabled && data?.decisions_model ? ` + ${data.decisions_model}` : "";
-      summary.textContent = `Gemini recovery (${data.model || "gemini-4-neon"}${thinkingPart}${decisionsPart}) is available through ${data.key_source || "configured key"}.`;
-    } else {
-      summary.textContent = `OpenAI recovery is available through ${data.key_source || "configured key"} using ${data.model || "default model"}.`;
-    }
-  } else if (keyConfigured && data?.package_available === false) {
-    summary.textContent = "An OpenAI key is configured, but the openai Python package is not installed in this environment.";
-  } else if (provider === "openai") {
-    summary.textContent = "Set OPENAI_API_KEY or config/ai.local.json to enable OCR/autofill. The key is never shown here.";
-  } else {
-    summary.textContent = "Set GEMINI_API_KEY (or config/ai.local.json) for Gemini 4 Neon (xhigh) + Decisions API, or OPENAI_API_KEY for OpenAI fallback. Keys are never shown here.";
+  const presentation = formatAiStatusPresentation(data);
+  if (pill) {
+    pill.textContent = presentation.pillText;
+    pill.className = `status-chip ${presentation.pillTone}`;
   }
+  if (summary) {
+    summary.textContent = presentation.summary;
+  }
+  const providerSelect = $("#ai-provider");
+  const modelSelect = $("#ai-gemini-model");
+  const thinkingSelect = $("#ai-thinking-level");
+  const localFallbackBox = $("#ai-local-ocr-fallback");
+  const provider = String(data?.provider || "gemini").trim().toLowerCase();
+  const activeModel = String(data?.model || "").trim();
+  if (providerSelect && ["gemini", "openai"].includes(provider)) {
+    providerSelect.value = provider;
+  }
+  if (modelSelect && modelSelect.options && typeof modelSelect.options[Symbol.iterator] === "function" && activeModel) {
+    const hasOption = Array.from(modelSelect.options).some((opt) => opt.value === activeModel);
+    if (!hasOption && typeof document?.createElement === "function") {
+      const option = document.createElement("option");
+      option.value = activeModel;
+      option.textContent = activeModel;
+      modelSelect.appendChild(option);
+    }
+    modelSelect.value = activeModel;
+  }
+  if (thinkingSelect && thinkingSelect.options && typeof thinkingSelect.options[Symbol.iterator] === "function") {
+    const level = String(data?.thinking_level || data?.reasoning_effort || "low").trim().toLowerCase();
+    const hasLevel = Array.from(thinkingSelect.options).some((opt) => opt.value === level);
+    if (hasLevel) thinkingSelect.value = level;
+  }
+  if (localFallbackBox && typeof data?.local_ocr_fallback_enabled === "boolean") {
+    localFallbackBox.checked = data.local_ocr_fallback_enabled;
+  }
+}
+
+function renderAiConfigResult(data, kind = "info") {
+  const box = $("#ai-config-result");
+  if (!box) return;
+  if (!data) {
+    box.className = "result-card compact-result hidden";
+    box.innerHTML = "";
+    return;
+  }
+  const chipKind = kind === "ok" || kind === "saved" ? "ready" : kind === "unconfigured" ? "info" : kind === "failed" ? "blocked" : statusChipClass(kind);
+  box.className = `result-card compact-result ${chipKind}`;
+  box.innerHTML = `
+    <div class="result-header compact-result-header">
+      <div>
+        <strong>${escapeHtml(data.message || "AI configuration updated.")}</strong>
+        ${data.config_path ? `<p>Saved to <code>${escapeHtml(data.config_path)}</code>${data.backup_path ? ` · Backup: <code>${escapeHtml(data.backup_path)}</code>` : ""}</p>` : ""}
+      </div>
+      <span class="status-chip ${chipKind}">${escapeHtml(data.status || kind)}</span>
+    </div>
+  `;
+}
+
+async function saveAiConfig() {
+  const provider = $("#ai-provider")?.value || "gemini";
+  const model = $("#ai-gemini-model")?.value || "";
+  const thinkingLevel = $("#ai-thinking-level")?.value || "low";
+  const localFallback = Boolean($("#ai-local-ocr-fallback")?.checked ?? true);
+  const apiKey = $("#ai-api-key")?.value.trim() || "";
+  const body = {
+    provider,
+    model,
+    thinking_level: thinkingLevel,
+    local_ocr_fallback_enabled: localFallback,
+  };
+  if (apiKey) body.api_key = apiKey;
+  const data = await requestJson("/api/ai/config", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  if ($("#ai-api-key")) $("#ai-api-key").value = "";
+  if (data.ai) {
+    state.aiStatus = data.ai;
+    renderAiStatus(state.aiStatus);
+  }
+  renderAiConfigResult(data, "saved");
+  showAlert(data.message || "AI & OCR settings saved.", "recorded");
+  return data;
+}
+
+async function testAiConnection() {
+  const data = await requestJson("/api/ai/test", { method: "POST" });
+  renderAiConfigResult(data, data.status || "info");
+  setStatus(data.status === "ok" ? "ready" : "info", data.message || "AI connection check completed.");
+  return data;
 }
 
 function renderGooglePhotosStatus(data) {
@@ -3744,7 +3911,37 @@ function renderGmailStatus(data) {
     drawerChip.className = `status-chip ${chipKind}`;
   }
   renderGmailSetup(data);
+  renderGmailRecoveryBanner(data);
   syncActionGates();
+}
+
+function renderGmailRecoveryBanner(data) {
+  const card = $("#gmail-auth-recovery-card");
+  if (!card) return;
+  const banner = deriveGmailRecoveryBanner(data);
+  card.classList.toggle("hidden", !banner.visible);
+  if (!banner.visible) return;
+  card.className = `result-card compact-result gmail-recovery-banner ${banner.severity === "warn" ? "blocked" : "info"}`;
+  const titleEl = $("#gmail-auth-recovery-title");
+  const msgEl = $("#gmail-auth-recovery-message");
+  const pillEl = $("#gmail-auth-recovery-pill");
+  const reconnectBtn = $("#gmail-recovery-reconnect");
+  const checkBtn = $("#gmail-recovery-check");
+  if (titleEl) titleEl.textContent = banner.title;
+  if (msgEl) msgEl.textContent = banner.message;
+  if (pillEl) {
+    pillEl.textContent = banner.severity === "warn" ? "reconnect" : "degraded";
+    pillEl.className = `status-chip ${banner.severity === "warn" ? "blocked" : "info"}`;
+  }
+  if (reconnectBtn) reconnectBtn.classList.toggle("hidden", !banner.showReconnect);
+  if (checkBtn) checkBtn.classList.toggle("hidden", !banner.showVerify);
+}
+
+async function checkGmailLiveAuth(forceRefresh = true) {
+  const data = await requestJson(`/api/gmail/auth-status?refresh=${forceRefresh ? "1" : "0"}`);
+  state.gmailStatus = { ...(state.gmailStatus || {}), ...data };
+  renderGmailStatus(state.gmailStatus);
+  return state.gmailStatus;
 }
 
 async function saveGmailConfig() {
@@ -4120,6 +4317,8 @@ async function createGmailApiDraft() {
   state.gmailCreateInFlight = true;
   renderGmailApiResult({ status: "info", message: "Creating Gmail draft and recording duplicate protection..." }, "info");
   syncActionGates();
+  const progress = typeof getActiveProgress === "function" ? getActiveProgress() : null;
+  progress?.start("Creating Gmail draft...", "Draft-only API call; no email is sent");
   try {
     const data = await requestJson("/api/gmail/drafts/create", {
       method: "POST",
@@ -4197,6 +4396,7 @@ async function createGmailApiDraft() {
     }
     throw error;
   } finally {
+    progress?.stop();
     if (state.gmailCreateRequestId === requestId) state.gmailCreateInFlight = false;
     syncActionGates();
   }
@@ -4222,6 +4422,8 @@ async function recoverGmailAttempt(action, options = {}) {
   }
   state.gmailCreateInFlight = true;
   syncActionGates();
+  const progress = typeof getActiveProgress === "function" ? getActiveProgress() : null;
+  progress?.start("Recovering Gmail draft attempt...", action);
   try {
     const data = await requestJson("/api/gmail/drafts/create", { method: "POST", body: JSON.stringify(request) });
     if (options.history) {
@@ -4261,6 +4463,7 @@ async function recoverGmailAttempt(action, options = {}) {
     await loadReference();
     return data;
   } finally {
+    progress?.stop();
     if (state.gmailCreateRequestId === requestId) state.gmailCreateInFlight = false;
     syncActionGates();
   }
@@ -4312,6 +4515,8 @@ async function importGooglePhotosPickerSelection() {
   const fileKey = `google-photos-picker:${sessionId}`;
   state.sourceRecoveryKeys.add(fileKey);
   syncSourceRecoveryGates();
+  const progress = typeof getActiveProgress === "function" ? getActiveProgress() : null;
+  progress?.start("Importing Google Photos selection...", sessionId);
   try {
     const payload = {
       session_id: sessionId,
@@ -4349,6 +4554,7 @@ async function importGooglePhotosPickerSelection() {
     focusHomeReviewCard();
     return data;
   } finally {
+    progress?.stop();
     state.sourceRecoveryKeys.delete(fileKey);
     if (state.sourceUploadPending?.fileKey === fileKey) state.sourceUploadPending = null;
     syncSourceRecoveryGates();
@@ -5053,6 +5259,7 @@ function renderLegalPdfRestorePlan(data) {
 
 async function loadLegalPdfApplyHistory() {
   const data = await requestJson("/api/integration/apply-history");
+  state.applyHistoryLoaded = true;
   renderLegalPdfApplyHistory(data);
   return data;
 }
@@ -6250,6 +6457,8 @@ async function prepareBatchIntakes() {
   const emailGrouping = currentBatchEmailGrouping(packetMode);
   const intakes = state.batchIntakes.map(cloneIntake);
   const capturedRevision = beginPreparation();
+  const progress = typeof getActiveProgress === "function" ? getActiveProgress() : null;
+  progress?.start("Preparing batch package...", `${intakes.length} queued request${intakes.length === 1 ? "" : "s"}`);
   try {
     const data = await requestWorkflowJson("/api/prepare", {
       method: "POST",
@@ -6274,6 +6483,7 @@ async function prepareBatchIntakes() {
     if (!isWorkflowResponseCurrent(capturedRevision, state.workflowRevision)) return null;
     throw error;
   } finally {
+    progress?.stop();
     finishPreparationWait(capturedRevision);
   }
 }
@@ -6497,6 +6707,8 @@ async function prepareIntake(options = {}) {
     preflightPayload.correction_reason = requestPayload.correction_reason;
   }
   const capturedRevision = beginPreparation();
+  const progress = typeof getActiveProgress === "function" ? getActiveProgress() : null;
+  progress?.start("Preparing PDF and draft payload...", "Validating preflight and rendering preview");
   try {
     const preflight = await requestWorkflowJson("/api/prepare/preflight", {
       method: "POST",
@@ -6528,8 +6740,40 @@ async function prepareIntake(options = {}) {
     if (!isWorkflowResponseCurrent(capturedRevision, state.workflowRevision)) return null;
     throw error;
   } finally {
+    progress?.stop();
     finishPreparationWait(capturedRevision);
   }
+}
+
+function renderPreparedDraftPreview(data) {
+  const box = $("#prepared-draft-preview");
+  if (!box) return;
+  const preview = data ? buildPreparedDraftPreview(data, preparedEmailTargets(data)) : { visible: false, items: [] };
+  if (!preview.visible) {
+    box.className = "result-card compact-result hidden";
+    box.innerHTML = "";
+    return;
+  }
+  box.className = "result-card compact-result info";
+  box.innerHTML = `
+    <div class="result-header compact-result-header">
+      <div>
+        <strong>${escapeHtml(preview.headerText)}</strong>
+        <p>Verify recipient, subject, attachments, and body snippet before ticking Ready to create the email draft.</p>
+      </div>
+      <span class="status-chip info">${escapeHtml(preview.count)} email${preview.count === 1 ? "" : "s"}</span>
+    </div>
+    <div class="prepared-draft-preview-list">
+      ${preview.items.map((item) => `
+        <div class="prepared-draft-preview-item">
+          <div><strong>To:</strong> <code>${escapeHtml(item.recipient)}</code></div>
+          <div><strong>Subject:</strong> ${escapeHtml(item.subject)}</div>
+          <div><strong>Attachments (${escapeHtml(item.attachmentCount)}):</strong> ${escapeHtml(item.attachmentNames.join(", ") || "none")}</div>
+          ${item.bodySnippet ? `<pre>${escapeHtml(item.bodySnippet)}</pre>` : ""}
+        </div>
+      `).join("")}
+    </div>
+  `;
 }
 
 function renderPrepared(data) {
@@ -6623,6 +6867,7 @@ function renderPrepared(data) {
     $("#record_payload").value = preparedRecordTarget().draft_payload;
   }
   if (data.correction_mode) renderDraftLifecycle(state.draftLifecycle);
+  renderPreparedDraftPreview(data);
   syncActionGates();
   refreshHomeWorkflow();
 }
@@ -6842,6 +7087,10 @@ function bindNavigation() {
   document.querySelectorAll(".nav-button[data-panel]").forEach((button) => {
     button.addEventListener("click", () => {
       showPanel(button.dataset.panel);
+      if (button.dataset.panel === "references") {
+        if (!state.diagnosticsLoaded) loadDiagnosticsStatus().catch(() => {});
+        if (!state.applyHistoryLoaded) loadLegalPdfApplyHistory().catch(() => {});
+      }
     });
   });
 }
@@ -7911,6 +8160,64 @@ function bindActions() {
       closeReviewDrawer();
     }
   });
+  $("#gmail-recovery-reconnect")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    try {
+      await runWithBusy(btn, "Opening...", () => startGmailOAuth());
+    } catch (error) {
+      setStatus("blocked", error.message);
+      showAlert(error.message, "blocked");
+    }
+  });
+  $("#gmail-recovery-check")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    try {
+      const result = await runWithBusy(btn, "Checking...", () => checkGmailLiveAuth(true));
+      showAlert(result?.message || "Gmail live auth status checked.", result?.reconnect_recommended ? "blocked" : "info");
+    } catch (error) {
+      setStatus("blocked", error.message);
+      showAlert(error.message, "blocked");
+    }
+  });
+  $("#save-ai-config")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    try {
+      await runWithBusy(btn, "Saving...", saveAiConfig);
+    } catch (error) {
+      renderAiConfigResult({ status: "failed", message: error.message }, "failed");
+      showAlert(error.message, "blocked");
+    }
+  });
+  $("#test-ai-connection")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    try {
+      await runWithBusy(btn, "Testing...", testAiConnection);
+    } catch (error) {
+      renderAiConfigResult({ status: "failed", message: error.message }, "failed");
+      showAlert(error.message, "blocked");
+    }
+  });
+  $("#history-search-input")?.addEventListener("input", (event) => {
+    state.historySearchQuery = String(event.target?.value || "").trim();
+    renderHistoryRecords();
+  });
+  document.addEventListener("keydown", async (event) => {
+    if (!(event.ctrlKey || event.metaKey) || event.key !== "Enter") return;
+    const targetId = event.target?.id;
+    if (targetId !== "home-numbered-answers" && targetId !== "numbered-answers") return;
+    if (!String(event.target.value || "").trim()) return;
+    event.preventDefault();
+    try {
+      await applyNumberedAnswers(
+        targetId === "home-numbered-answers"
+          ? { sourceSelector: "#home-numbered-answers", openDrawer: false }
+          : {}
+      );
+    } catch (error) {
+      setStatus("blocked", error.message);
+      showAlert(error.message, "blocked");
+    }
+  });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     if (!$("#interpretation-review-drawer-backdrop").classList.contains("hidden")) {
@@ -7923,7 +8230,17 @@ function bindActions() {
 
 bindNavigation();
 bindActions();
-const _ignoredWorkspaceDraftTargets = new Set(["workspace-resume-profile", "camera-search", "history-sent-date"]);
+const _ignoredWorkspaceDraftTargets = new Set([
+  "workspace-resume-profile",
+  "camera-search",
+  "history-sent-date",
+  "history-search-input",
+  "ai-provider",
+  "ai-gemini-model",
+  "ai-thinking-level",
+  "ai-api-key",
+  "ai-local-ocr-fallback",
+]);
 document.addEventListener("input", (event) => {
   if (_ignoredWorkspaceDraftTargets.has(event.target?.id)) return;
   state.workspaceDraft.editVersion = (state.workspaceDraft.editVersion || 0) + 1;
@@ -7958,15 +8275,13 @@ checkServerHealth().catch(() => {});
 setInterval(() => {
   checkServerHealth().catch(() => {});
 }, 30000);
-loadReference().catch((error) => {
+loadBootstrap().catch((error) => {
   setStatus("error", error.message);
   showAlert(error.message, "error");
   updateHomeReviewCard({ status: "error", message: error.message });
 });
-loadAiStatus().catch(() => {});
-loadGooglePhotosStatus().catch(() => {});
-loadGmailStatus().catch(() => {});
-loadBackupStatus().catch(() => {});
-loadDiagnosticsStatus().catch(() => {});
-loadLegalPdfApplyHistory().catch(() => {});
+if (state.activePanel === "references") {
+  loadDiagnosticsStatus().catch(() => {});
+  loadLegalPdfApplyHistory().catch(() => {});
+}
 initializeCameraPicker().catch(() => {});

@@ -13,7 +13,7 @@ Use this skill whenever preparing an in-person interpreting `requerimento de hon
 ## 1. Classify and Inspect Source
 
 1. Confirm the source is an in-person interpreting service.
-   - AI OCR/extraction defaults to Gemini 4 Neon (`thinking_level="xhigh"`) plus calibrated Decisions API (`gemini-decision-1`) screening when `GEMINI_API_KEY` or `config/ai.local.json` is set (OpenAI remains supported as fallback); both remain evidence only behind deterministic rules.
+   - AI OCR/extraction defaults to Gemini 3.8 Flash (`thinking_level="low"`) plus calibrated Decisions API (`gemini-decision-1`) screening when `GEMINI_API_KEY` or `config/ai.local.json` is set (OpenAI remains supported as fallback); both remain evidence only behind deterministic rules.
    - Set aside written-translation-only or word-count notices.
    - If a mixed notice has an explicit in-person interpreting appointment, bill only interpreting. If ambiguous, ask a numbered scope question.
    - Skip police-prepared fee-request forms (signed or unsigned) and PSP PAC procedures per local policy.

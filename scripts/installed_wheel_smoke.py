@@ -77,7 +77,9 @@ with patch.object(socket.socket, "connect", guarded_connect), patch.object(socke
         page = client.get("/")
         assert page.status_code == 200 and "LegalPDF Honorários" in page.text
         assert client.get("/static/app.js").status_code == 200
+        assert client.get("/static/busy_ui.js").status_code == 200
         assert client.get("/static/camera_picker.js").status_code == 200
+        assert client.get("/static/gmail_auth_presentation.js").status_code == 200
         assert client.get("/static/review_guidance.js").status_code == 200
         assert client.get("/static/workspace_draft.js").status_code == 200
         assert client.get("/static/style.css").status_code == 200
@@ -116,7 +118,7 @@ def _copy_build_sources(project_root: Path, target: Path) -> None:
     for filename in ("pyproject.toml", "README.md"):
         shutil.copy2(project_root / filename, target / filename)
     for directory, extensions in (
-        ("honorarios_app", {".py", ".html", ".css", ".js"}),
+        ("honorarios_app", {".py", ".html", ".css", ".js", ".ps1"}),
         ("scripts", {".py", ".mjs"}),
     ):
         for source in (project_root / directory).rglob("*"):

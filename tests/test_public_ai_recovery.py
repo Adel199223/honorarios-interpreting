@@ -420,8 +420,9 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
     def test_default_status_and_config_resolution_with_openai_fallback(self):
         default_status = ai.ai_status_payload(self.config)
         self.assertEqual(default_status['provider'], 'gemini')
-        self.assertEqual(default_status['model'], 'gemini-4-neon')
-        self.assertEqual(default_status['thinking_level'], 'xhigh')
+        self.assertEqual(default_status['model'], 'gemini-3.8-flash')
+        self.assertEqual(default_status['thinking_level'], 'low')
+        self.assertEqual(default_status['pricing_snapshot_id'], 'gemini_public_standard_2026_11_28')
         self.assertTrue(default_status['decisions_enabled'])
         self.assertEqual(default_status['decisions_model'], 'gemini-decision-1')
         self.assertFalse(default_status['configured'])
@@ -432,9 +433,15 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
         }), encoding='utf-8')
         gemini_cfg = ai.resolve_ai_config(self.config, {})
         self.assertEqual((gemini_cfg.provider, gemini_cfg.model, gemini_cfg.thinking_level, gemini_cfg.configured),
-                         ('gemini', 'gemini-4-neon', 'xhigh', True))
+                         ('gemini', 'gemini-3.8-flash', 'low', True))
         self.assertEqual(gemini_cfg.key_source, 'config/ai.local.json')
         self.assertNotIn(str(self.root), gemini_cfg.key_source)
+
+        lite_cfg = ai.resolve_ai_config(self.config, {'HONORARIOS_GEMINI_MODEL': 'gemini-3.5-flash-lite', 'HONORARIOS_GEMINI_THINKING_LEVEL': 'minimal'})
+        self.assertEqual((lite_cfg.model, lite_cfg.thinking_level), ('gemini-3.5-flash-lite', 'minimal'))
+
+        neon_cfg = ai.resolve_ai_config(self.config, {'HONORARIOS_GEMINI_MODEL': 'gemini-4-neon', 'HONORARIOS_GEMINI_THINKING_LEVEL': 'xhigh'})
+        self.assertEqual((neon_cfg.model, neon_cfg.thinking_level), ('gemini-4-neon', 'xhigh'))
 
         carbon_cfg = ai.resolve_ai_config(self.config, {'HONORARIOS_GEMINI_MODEL': 'gemini-4-carbon', 'HONORARIOS_GEMINI_THINKING_LEVEL': 'xhigh'})
         self.assertEqual(carbon_cfg.thinking_level, 'high')
@@ -502,8 +509,15 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
 
         transport = ai.httpx.MockTransport(handler)
         orig_client = ai.httpx.Client
-        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
-             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=transport, **kw)):
+        with patch.dict(
+            ai.os.environ,
+            {
+                'GEMINI_API_KEY': self.fake_gemini_key,
+                'HONORARIOS_GEMINI_MODEL': 'gemini-4-neon',
+                'HONORARIOS_GEMINI_THINKING_LEVEL': 'xhigh',
+            },
+            clear=True,
+        ), patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=transport, **kw)):
             uploaded = services.recover_source_upload(
                 filename='fictional.png',
                 content_type='image/png',
@@ -635,6 +649,200 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
         self.assertEqual(quota_result['status'], 'failed')
         self.assertIn('Free Tier', quota_result['reason'])
         self.assertNotIn('SECRET TEXT', json.dumps(quota_result))
+
+    def test_default_flash_ocr_cost_and_fallback_and_recitation_windows_ocr_and_fatal_stop(self):
+        orig_client = ai.httpx.Client
+        ok_payload = {
+            'raw_visible_text': 'Processo 820/26.0TSTXX\nGNR de Fictional City\n26/09/2026',
+            'case_numbers': ['820/26.0TSTXX'],
+            'source_scope': 'clear',
+            'incidental_background_text': '',
+            'fields': {
+                'raw_case_number': '820/26.0TSTXX',
+                'case_number': '820/26.0TSTXX',
+                'service_date': '2026-09-26',
+                'service_entity': 'Guarda Nacional Republicana',
+                'service_entity_type': 'gnr',
+                'service_place': 'GNR de Fictional City',
+            },
+            'translation_indicators': [],
+            'warnings': [],
+        }
+
+        # 1) Default gemini-3.8-flash (low) -> transient 503 falls back cleanly to gemini-3.5-flash-lite with cost estimate.
+        fallback_models: list[str] = []
+
+        def fallback_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
+                fallback_models.append(body['model'])
+                if len(fallback_models) == 1:
+                    return ai.httpx.Response(503, json={'error': {'message': 'Transient overload'}})
+                return ai.httpx.Response(200, json={
+                    'id': 'v1_lite_fallback',
+                    'model': body['model'],
+                    'status': 'completed',
+                    'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': json.dumps(ok_payload)}]}],
+                    'usage': {'total_input_tokens': 1000, 'total_cached_tokens': 0, 'total_output_tokens': 200, 'total_tokens': 1200},
+                })
+            return ai.httpx.Response(200, json={'answers': {}})
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(fallback_handler), **kw)):
+            fallback_res = ai.recover_source_with_ai(
+                filename='fictional.png',
+                content_type='image/png',
+                content=self.image_bytes,
+                source_kind='photo',
+                config_path=self.config,
+            )
+        self.assertEqual(fallback_models, ['gemini-3.8-flash', 'gemini-3.5-flash-lite'])
+        self.assertEqual(fallback_res['status'], 'ok')
+        self.assertTrue(fallback_res['fallback_used'])
+        self.assertEqual(fallback_res['model'], 'gemini-3.5-flash-lite')
+        self.assertEqual(fallback_res['estimated_cost']['snapshot_id'], 'gemini_public_standard_2026_11_28')
+        self.assertGreater(fallback_res['estimated_cost']['estimated_usd'], 0.0)
+
+        # 2) HTTP 400 recitation stops cloud resubmission immediately and hands off to Windows local OCR.
+        recitation_calls: list[str] = []
+
+        def recitation_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            recitation_calls.append(body.get('model', ''))
+            return ai.httpx.Response(400, json={'error': {'status': 'INVALID_ARGUMENT', 'message': 'Blocked due to RECITATION'}})
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(recitation_handler), **kw)), \
+             patch('honorarios_app.windows_ocr.windows_ocr_available', return_value=True), \
+             patch('honorarios_app.windows_ocr.recognize_png', return_value=({'text': 'Tribunal Judicial de Fictional City\nProcesso 820/26.0TSTXX\n26/09/2026\nArtigo 64.0 do CPP', 'words': []},)):
+            rec_upload = services.recover_source_upload(
+                filename='fictional.png',
+                content_type='image/png',
+                content=self.image_bytes,
+                source_kind='photo',
+                paths=self.paths,
+            )
+        rec_res = rec_upload['ai_recovery']
+        self.assertEqual(recitation_calls, ['gemini-3.8-flash'])
+        self.assertEqual(rec_res['status'], 'ok')
+        self.assertEqual(rec_res['provider'], 'windows_ocr')
+        self.assertEqual(rec_res['estimated_cost']['estimated_usd'], 0.0)
+        self.assertIn('Artigo 64.º do CPP', rec_res['raw_visible_text'])
+        self.assertEqual(rec_upload['candidate_intake'].get('case_number'), '820/26.0TSTXX')
+
+        # 3) Fatal 401 stops immediately without fallback retry or Windows local OCR.
+        fatal_calls: list[str] = []
+
+        def fatal_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            fatal_calls.append(body.get('model', ''))
+            return ai.httpx.Response(401, json={'error': {'message': 'API key invalid'}})
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(fatal_handler), **kw)), \
+             patch.object(ai, 'recognize_image_bytes_with_windows_ocr') as local_ocr_mock:
+            fatal_res = ai.recover_source_with_ai(
+                filename='fictional.png',
+                content_type='image/png',
+                content=self.image_bytes,
+                source_kind='photo',
+                config_path=self.config,
+            )
+        self.assertEqual(fatal_calls, ['gemini-3.8-flash'])
+        self.assertEqual(fatal_res['status'], 'failed')
+        self.assertTrue(fatal_res['fatal_stop'])
+        local_ocr_mock.assert_not_called()
+
+    def test_scanned_pdf_renders_page_images_when_only_gemini_is_configured(self):
+        orig_client = ai.httpx.Client
+        captured_inputs: list[list] = []
+
+        def pdf_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
+                captured_inputs.append(body['input'])
+                return ai.httpx.Response(200, json={
+                    'id': 'v1_scanned_pdf_gemini',
+                    'model': body['model'],
+                    'status': 'completed',
+                    'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': json.dumps({
+                        'raw_visible_text': 'Processo 910/26.0TSTXX\nComparecer 2026-10-01',
+                        'case_numbers': ['910/26.0TSTXX'],
+                        'source_scope': 'clear',
+                        'fields': {'case_number': '910/26.0TSTXX', 'raw_case_number': '910/26.0TSTXX', 'service_date': '2026-10-01'},
+                    })}]}],
+                })
+            return ai.httpx.Response(200, json={'answers': {}})
+
+        rendered_page = self.paths.source_upload_dir / 'scanned_page_1.png'
+        rendered_page.parent.mkdir(parents=True, exist_ok=True)
+        rendered_page.write_bytes(self.image_bytes)
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(pdf_handler), **kw)), \
+             patch.object(services, '_pdf_text_and_page_count', return_value=('short', 1, [1])), \
+             patch.object(services, 'render_pdf_pages_for_source', return_value=([rendered_page], [])) as render_mock:
+            uploaded = services.recover_source_upload(
+                filename='scanned.pdf',
+                content_type='application/pdf',
+                content=b'%PDF-1.4\n%%EOF\n',
+                source_kind='notification_pdf',
+                paths=self.paths,
+            )
+        render_mock.assert_called_once()
+        self.assertTrue(captured_inputs)
+        self.assertEqual(uploaded['ai_recovery']['status'], 'ok')
+        self.assertEqual(uploaded['candidate_intake']['case_number'], '910/26.0TSTXX')
+
+    def test_complete_text_seven_page_pdf_succeeds_while_scanned_four_page_pdf_blocks(self):
+        orig_client = ai.httpx.Client
+
+        def pdf_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
+                return ai.httpx.Response(200, json={
+                    'id': 'v1_seven_page_text_pdf_gemini',
+                    'model': body['model'],
+                    'status': 'completed',
+                    'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': json.dumps({
+                        'raw_visible_text': 'Tribunal Judicial\nProcesso 920/26.0TSTXX\nComparecer 2026-10-12',
+                        'case_numbers': ['920/26.0TSTXX'],
+                        'source_scope': 'clear',
+                        'fields': {'case_number': '920/26.0TSTXX', 'raw_case_number': '920/26.0TSTXX', 'service_date': '2026-10-12'},
+                    })}]}],
+                })
+            return ai.httpx.Response(200, json={'answers': {}})
+
+        seven_page_text = (
+            'Tribunal Judicial da Comarca de Teste\nProcesso Comum n.º 920/26.0TSTXX\n'
+            + ('Texto completo legível do documento jurídico para validação multi-página. ' * 25)
+        )
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(pdf_handler), **kw)), \
+             patch.object(services, '_pdf_text_and_page_count', return_value=(seven_page_text, 7, [])) as extract_mock, \
+             patch.object(services, 'render_pdf_pages_for_source') as render_mock:
+            uploaded = services.recover_source_upload(
+                filename='complete_7p.pdf',
+                content_type='application/pdf',
+                content=b'%PDF-1.4\n%%EOF\n',
+                source_kind='notification_pdf',
+                paths=self.paths,
+            )
+        extract_mock.assert_called_once()
+        render_mock.assert_not_called()
+        self.assertEqual(uploaded['ai_recovery']['status'], 'ok')
+        self.assertEqual(uploaded['candidate_intake']['case_number'], '920/26.0TSTXX')
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(services, '_pdf_text_and_page_count', return_value=('', 4, [1, 2, 3, 4])):
+            with self.assertRaises(services.IntakeError):
+                services.recover_source_upload(
+                    filename='scanned_4p.pdf',
+                    content_type='application/pdf',
+                    content=b'%PDF-1.4\n%%EOF\n',
+                    source_kind='notification_pdf',
+                    paths=self.paths,
+                )
 
 
 if __name__ == '__main__':
