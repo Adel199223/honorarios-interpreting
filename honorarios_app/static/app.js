@@ -8299,3 +8299,73 @@ if (state.activePanel === "references") {
   loadLegalPdfApplyHistory().catch(() => {});
 }
 initializeCameraPicker().catch(() => {});
+
+function applyLegalPdfPrefillPayload(detail) {
+  if (!detail || typeof detail !== "object") return { applied: false, reason: "invalid_payload" };
+  const hasExisting = Boolean(
+    String($("#case_number")?.value || "").trim()
+    || String($("#payment_entity")?.value || "").trim()
+    || String($("#source_text")?.value || "").trim()
+    || state.currentIntake
+  );
+  if (hasExisting && typeof window.confirm === "function") {
+    const confirmed = window.confirm(
+      "Replace the current Honorários candidate inputs with case details imported from LegalPDF Translate? "
+      + "Nothing will be prepared or sent automatically."
+    );
+    if (!confirmed) return { applied: false, reason: "cancelled_by_user" };
+  }
+  const caseNumber = String(detail.case_number || "").trim();
+  const paymentEntity = String(detail.payment_entity || "").trim();
+  const servicePlace = String(detail.service_place || "").trim();
+  const closingCity = String(detail.closing_city || "").trim();
+  const dateRole = String(detail.date_role || "").trim();
+  const serviceDate = dateRole === "service_date" ? String(detail.service_date || "").trim() : "";
+  const sourceFilename = String(detail.source_filename || "").trim();
+
+  if ($("#case_number") && caseNumber) $("#case_number").value = caseNumber;
+  if ($("#payment_entity") && paymentEntity) $("#payment_entity").value = paymentEntity;
+  if ($("#service_place") && servicePlace) $("#service_place").value = servicePlace;
+  if ($("#service_date") && serviceDate) $("#service_date").value = serviceDate;
+
+  const baseIntake = state.currentIntake && typeof state.currentIntake === "object"
+    ? { ...state.currentIntake }
+    : {};
+  if (caseNumber) baseIntake.case_number = caseNumber;
+  if (paymentEntity) baseIntake.payment_entity = paymentEntity;
+  if (servicePlace) baseIntake.service_place = servicePlace;
+  if (closingCity) baseIntake.closing_city = closingCity;
+  if (serviceDate) {
+    baseIntake.service_date = serviceDate;
+    baseIntake.service_date_source = "legalpdf_translate_handoff_review";
+  }
+  if (sourceFilename) baseIntake.source_filename = sourceFilename;
+  baseIntake.imported_from_legalpdf_translate = true;
+  state.currentIntake = baseIntake;
+  state.workspaceDraft.manualDirty = true;
+  if (typeof showPanel === "function") showPanel("new-job");
+  if (typeof markWorkflowStale === "function") markWorkflowStale();
+  showAlert(
+    "Imported candidate details from LegalPDF Translate — review required before preparing any PDF or draft.",
+    "recorded"
+  );
+  if (typeof reviewIntake === "function") {
+    reviewIntake({ openDrawer: false }).catch(() => {});
+  }
+  return { applied: true, send_allowed: false };
+}
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== window.location.origin) return;
+  const payload = event.data;
+  if (!payload || typeof payload !== "object" || payload.type !== "legalpdf:prefill-honorarios") return;
+  const outcome = applyLegalPdfPrefillPayload(payload.detail || {});
+  try {
+    event.source?.postMessage(
+      { type: "legalpdf:honorarios-prefill-ack", ...outcome, send_allowed: false },
+      event.origin
+    );
+  } catch {
+    // Ignore cross-window ack failure cleanly.
+  }
+});

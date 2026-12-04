@@ -1,5 +1,18 @@
 # LegalPDF Honorários app knowledge
 
+## Canonical template restoration, draft-only hardening, and unified LegalPDF Translate mount — 4 December 2026, completed locally
+
+Completed on branch `feat/honorarios-template-and-integration` above checkpoint `fd436aa`:
+- **Immutable authoritative interpreting fee template (`CANONICAL_TEMPLATE_VERSION = "interprete_canonical_v1"`)**: Restored the approved canonical Portuguese structure and wording across `scripts/generate_pdf.py`, `templates/interprete_requerimento.html`, `honorarios_app/pdf_templates/interprete_requerimento.html`, `honorarios_app/personal_profiles.py`, `honorarios_app/services.py`, `honorarios_app/runtime.py`, `config/profile.example.json`, `scripts/build_public_candidate.py`, and LegalPDF Translate (`src/legalpdf_translate/honorarios_docx.py`). Key invariants locked by `tests/test_canonical_template.py`:
+  - `Venho por este meio requerer o pagamento dos honorários devidos...` (`Este serviço inclui a taxa IVA de 23% e não tem retenção de IRS.`, `O Pagamento deverá ser efetuado para o seguinte IBAN:`, `Melhores cumprimentos,`, centered `Espera deferimento`, `{city} {day} de {month} de {year}` without comma, centered `O requerente` + typed name).
+  - Working hours and handwritten signature lines are permanently omitted from the rendered PDF. Transport text integrates cleanly into `service_paragraph`, distinct police/PJ venues appear via `_should_include_service_place_in_body`, travel-only keeps its separate wording without VAT/IRS, and uncertain capture/closing cities never fall back silently to a hardcoded city or origin.
+- **Email corroboration & strict Gmail draft-only boundary**:
+  - `honorarios_app/ai_recovery.py` (`_independent_local_ocr_text_for_email_check`, `_normalize_ai_payload`) requires emails extracted by AI to be corroborated by independent local text (`deterministic_text` or `Windows.Media.Ocr`), rejecting uncorroborated AI emails (`uncorroborated_ai_email_detected=True`) and keeping `data/court-emails.json` authoritative.
+  - `honorarios_app/gmail_draft_api.py` (`assert_allowed_gmail_api_request`, `_gmail_api_request`), `honorarios_app/gmail_sent_sync.py`, and `scripts/antigravity_gmail_handoff.py` (`assert_draft_only_gmail_cli_command`) enforce an explicit draft-only URL/method/CLI allowlist blocking all Gmail send, reply, forward, batchModify, and non-user-requested delete/trash paths before any socket or CLI execution (`tests/test_gmail_draft_only_security.py`).
+- **Unified integration support (`?embedded=1` & `postMessage`)**:
+  - Added `?embedded=1` layout (`honorarios_app/web.py`, `honorarios_app/templates/index.html`, `honorarios_app/static/style.css`) and same-origin `postMessage` prefill (`legalpdf:prefill-honorarios` -> `applyLegalPdfPrefillPayload` in `honorarios_app/static/app.js`) so LegalPDF Translate mounts Honorários cleanly on `/honorarios` (live) and `/honorarios-shadow` (isolated synthetic shadow) while remaining standalone-runnable on port `8765`/`8878`.
+- **Rollback**: `git checkout fd436aa -- .` (or switch back from `feat/honorarios-template-and-integration` to `feat/honorarios-pre-integration-hardening`), keeping local `config/`, `data/`, and `output/` untouched.
+
 ## Pre-integration hardening, inference guards, and prefixed mount readiness — 3 December 2026, completed locally
 
 Completed focused hardening on branch `feat/honorarios-pre-integration-hardening` above baseline checkpoint `1be7bab`:

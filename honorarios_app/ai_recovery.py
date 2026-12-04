@@ -744,7 +744,36 @@ def _json_from_model_text(text: str) -> dict[str, Any]:
     return data
 
 
-def _normalize_ai_payload(payload: dict[str, Any], *, deterministic_text: str = "") -> dict[str, Any]:
+def _independent_local_ocr_text_for_email_check(
+    *,
+    content: bytes,
+    source_kind: str,
+    rendered_page_images: list[str] | None = None,
+) -> str:
+    """Run local Windows OCR strictly to corroborate an AI-extracted recipient email."""
+    image_blobs: list[bytes] = []
+    if source_kind == "photo":
+        image_blobs = [content]
+    elif source_kind == "notification_pdf":
+        image_blobs = _decode_data_url_images(rendered_page_images)[:MAX_PDF_OCR_PAGES]
+    chunks: list[str] = []
+    for blob in image_blobs:
+        try:
+            local = recognize_image_bytes_with_windows_ocr(blob, language="pt-PT")
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(local, dict) and local.get("status") == "ok" and str(local.get("text") or "").strip():
+            chunks.append(str(local["text"]).strip())
+    return "\n".join(chunks).strip()
+
+
+def _normalize_ai_payload(
+    payload: dict[str, Any],
+    *,
+    deterministic_text: str = "",
+    independent_ocr_text: str = "",
+    require_independent_email_corroboration: bool = False,
+) -> dict[str, Any]:
     fields = payload.get("fields")
     if not isinstance(fields, dict):
         fields = {}
@@ -761,15 +790,36 @@ def _normalize_ai_payload(payload: dict[str, Any], *, deterministic_text: str = 
         if value not in (None, "", [])
     }
     inferred_email_rejected = False
-    combined_literal_text = "\n".join(part for part in (raw_text, deterministic_text) if part).strip()
-    literal_emails = {item.lower() for item in EMAIL_RE.findall(combined_literal_text)}
+    uncorroborated_ai_email_detected = False
+    uncorroborated_email_candidates: list[str] = []
+    email_provenance = ""
+    combined_literal_text = "\n".join(part for part in (raw_text, deterministic_text, independent_ocr_text) if part).strip()
+    independent_text = "\n".join(part for part in (deterministic_text, independent_ocr_text) if part).strip()
+    independent_emails = {item.lower() for item in EMAIL_RE.findall(independent_text)}
+    ai_raw_emails = {item.lower() for item in EMAIL_RE.findall(raw_text)}
+    use_independent_gate = bool(require_independent_email_corroboration or independent_text)
     for email_key in ("court_email", "recipient_email"):
         candidate_email = str(normalized_fields.get(email_key) or "").strip()
         if not candidate_email:
             continue
-        if candidate_email.lower() not in literal_emails:
-            normalized_fields.pop(email_key, None)
-            inferred_email_rejected = True
+        lowered_candidate = candidate_email.lower()
+        if use_independent_gate:
+            if lowered_candidate in independent_emails:
+                email_provenance = "independent_source_text"
+            elif lowered_candidate in ai_raw_emails:
+                normalized_fields.pop(email_key, None)
+                uncorroborated_ai_email_detected = True
+                if lowered_candidate not in uncorroborated_email_candidates:
+                    uncorroborated_email_candidates.append(lowered_candidate)
+            else:
+                normalized_fields.pop(email_key, None)
+                inferred_email_rejected = True
+        else:
+            if lowered_candidate in ai_raw_emails:
+                email_provenance = "ai_visible_text_only"
+            else:
+                normalized_fields.pop(email_key, None)
+                inferred_email_rejected = True
     resolved_entity_type = classify_foreground_judicial_entity(
         combined_literal_text,
         service_entity=str(normalized_fields.get("service_entity") or ""),
@@ -795,11 +845,18 @@ def _normalize_ai_payload(payload: dict[str, Any], *, deterministic_text: str = 
         "translation_indicators": [str(item) for item in indicators if str(item).strip()],
         "warnings": [str(item) for item in warnings if str(item).strip()],
         **({"inferred_email_rejected": True} if inferred_email_rejected else {}),
+        **({"uncorroborated_ai_email_detected": True, "uncorroborated_email_candidates": uncorroborated_email_candidates} if uncorroborated_ai_email_detected else {}),
+        **({"email_provenance": email_provenance} if email_provenance else {}),
     }
     if inferred_email_rejected:
         result["warnings"].append(
             "AI returned a court_email not literally printed in the visible source text; "
             "it was discarded so authoritative court directory routing applies separately."
+        )
+    if uncorroborated_ai_email_detected:
+        result["warnings"].append(
+            "AI reported a recipient email address that was not independently corroborated by deterministic PDF text or local OCR; "
+            "authoritative court directory routing or guided review is required."
         )
     if source_scope_requires_review(raw_text, result):
         result['source_scope'] = 'uncertain'
@@ -1696,6 +1753,7 @@ def _single_gemini_interaction_attempt(
     context_text: str,
     source_items: list[dict[str, Any]],
     deterministic_text: str = "",
+    independent_email_corroboration_fn: Any = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any], Exception | None, bool, bool]:
     """Run one Gemini Interactions call; returns (normalized_payload, usage_meta, exc, recitation_blocked, fatal_stop)."""
     started_at = datetime.now(timezone.utc).isoformat()
@@ -1749,7 +1807,14 @@ def _single_gemini_interaction_attempt(
         if (data or {}).get("status", "completed") != "completed":
             raise ValueError("Incomplete provider extraction.")
         text = _extract_gemini_interaction_text(data or {})
-        normalized = _normalize_ai_payload(_json_from_model_text(text), deterministic_text=deterministic_text)
+        raw_payload = _json_from_model_text(text)
+        extra_ocr_text = independent_email_corroboration_fn(raw_payload) if independent_email_corroboration_fn is not None else ""
+        normalized = _normalize_ai_payload(
+            raw_payload,
+            deterministic_text=deterministic_text,
+            independent_ocr_text=extra_ocr_text,
+            require_independent_email_corroboration=True,
+        )
         return normalized, usage_metadata, None, False, False
     except Exception as exc:  # noqa: BLE001
         return None, usage_metadata, exc, _is_gemini_recitation_error(exc), _is_fatal_ai_stop_error(exc)
@@ -1811,6 +1876,26 @@ def _recover_with_gemini_interactions(
             candidate_specs.append((fb_model, recommended_gemini_thinking_level(fb_model)))
             break
 
+    _cached_local_ocr: list[str] = []
+
+    def _corroborate_email(raw_payload: dict[str, Any]) -> str:
+        fields = raw_payload.get("fields") if isinstance(raw_payload.get("fields"), dict) else {}
+        claims = [str(fields.get(k) or "").strip().lower() for k in ("court_email", "recipient_email") if str(fields.get(k) or "").strip()]
+        if not claims:
+            return ""
+        det_emails = {item.lower() for item in EMAIL_RE.findall(deterministic_text or "")}
+        if all(c in det_emails for c in claims):
+            return ""
+        if not _cached_local_ocr:
+            _cached_local_ocr.append(
+                _independent_local_ocr_text_for_email_check(
+                    content=content,
+                    source_kind=source_kind,
+                    rendered_page_images=rendered_page_images,
+                )
+            )
+        return _cached_local_ocr[0]
+
     attempts: list[dict[str, Any]] = []
     usage_metadata: dict[str, Any] = {}
     normalized: dict[str, Any] | None = None
@@ -1830,6 +1915,7 @@ def _recover_with_gemini_interactions(
             context_text=context_text,
             source_items=source_items,
             deterministic_text=deterministic_text,
+            independent_email_corroboration_fn=_corroborate_email,
         )
         usage_metadata = usage_meta
         active_model = attempt_model
@@ -1941,6 +2027,7 @@ def _recover_with_gemini_interactions(
             context_text=context_text,
             source_items=hi_items,
             deterministic_text=deterministic_text,
+            independent_email_corroboration_fn=_corroborate_email,
         )
         usage_metadata = _merge_api_usage_metadata(usage_metadata, hi_usage)
         hi_ok = hi_exc is None and hi_norm is not None and bool(hi_norm.get("raw_visible_text"))
@@ -2139,7 +2226,25 @@ def _recover_with_openai(
         if getattr(response, "status", "completed") != "completed":
             raise ValueError("Incomplete provider extraction.")
         text = _extract_output_text(response)
-        normalized = _normalize_ai_payload(_json_from_model_text(text), deterministic_text=deterministic_text)
+        raw_payload = _json_from_model_text(text)
+        fields = raw_payload.get("fields") if isinstance(raw_payload.get("fields"), dict) else {}
+        claims = [str(fields.get(k) or "").strip().lower() for k in ("court_email", "recipient_email") if str(fields.get(k) or "").strip()]
+        det_emails = {item.lower() for item in EMAIL_RE.findall(deterministic_text or "")}
+        extra_ocr_text = (
+            _independent_local_ocr_text_for_email_check(
+                content=content,
+                source_kind=source_kind,
+                rendered_page_images=rendered_page_images,
+            )
+            if claims and not all(c in det_emails for c in claims)
+            else ""
+        )
+        normalized = _normalize_ai_payload(
+            raw_payload,
+            deterministic_text=deterministic_text,
+            independent_ocr_text=extra_ocr_text,
+            require_independent_email_corroboration=True,
+        )
     except Exception as exc:  # noqa: BLE001
         return {
             "status": "failed",

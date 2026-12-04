@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit
 
 import httpx
 
@@ -38,6 +38,70 @@ GMAIL_AUTH_READY_TTL_SECONDS = 60.0
 GMAIL_AUTH_FAILED_TTL_SECONDS = 15.0
 _GMAIL_AUTH_LOCK = threading.Lock()
 _GMAIL_AUTH_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+_ALLOWED_GMAIL_GET_PATTERNS = (
+    "/gmail/v1/users/me/profile",
+    "/gmail/v1/users/me/drafts",
+    "/gmail/v1/users/me/messages",
+)
+
+
+def assert_allowed_gmail_api_request(method: str, url: str) -> None:
+    """Enforce a strict allowlist of draft/read/oauth endpoints; never allow send/delete."""
+    upper_method = str(method or "").strip().upper()
+    parsed = urlsplit(str(url or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    raw_path = parsed.path or ""
+    decoded_path = unquote(raw_path)
+
+    if scheme != "https" or not host:
+        raise PermissionError(f"Blocked non-HTTPS Gmail transport URL: {method} {url}")
+    if upper_method not in {"GET", "POST"}:
+        raise PermissionError(f"Blocked prohibited HTTP method {upper_method} for Gmail transport.")
+    if "/send" in decoded_path.lower() or decoded_path.lower().endswith(":send"):
+        raise PermissionError(f"Blocked prohibited Gmail send endpoint: {upper_method} {decoded_path}")
+    if ".." in raw_path or ".." in decoded_path or "\\" in raw_path or "\\" in decoded_path:
+        raise PermissionError(f"Blocked unsafe Gmail transport path: {raw_path}")
+
+    if host == "oauth2.googleapis.com":
+        if upper_method == "POST" and decoded_path == "/token":
+            return
+        raise PermissionError(f"Blocked disallowed OAuth endpoint: {upper_method} {host}{decoded_path}")
+
+    if host == "www.googleapis.com":
+        if upper_method == "GET" and decoded_path == "/oauth2/v2/userinfo":
+            return
+        raise PermissionError(f"Blocked disallowed Google userinfo endpoint: {upper_method} {host}{decoded_path}")
+
+    if host != "gmail.googleapis.com":
+        raise PermissionError(f"Blocked disallowed Gmail host: {host}")
+
+    if upper_method == "POST":
+        if decoded_path == "/gmail/v1/users/me/drafts":
+            return
+        raise PermissionError(f"Blocked prohibited Gmail POST endpoint: {decoded_path}")
+
+    # GET allowlist only: profile, drafts list/get, messages list/get/attachment get.
+    if decoded_path in _ALLOWED_GMAIL_GET_PATTERNS:
+        return
+    if raw_path.startswith("/gmail/v1/users/me/drafts/"):
+        remainder = raw_path[len("/gmail/v1/users/me/drafts/"):]
+        if remainder and "/" not in remainder and not unquote(remainder).lower().endswith("send"):
+            return
+    if raw_path.startswith("/gmail/v1/users/me/messages/"):
+        remainder = raw_path[len("/gmail/v1/users/me/messages/"):]
+        parts = remainder.split("/")
+        if len(parts) == 1 and parts[0]:
+            return
+        if len(parts) == 3 and parts[0] and parts[1] == "attachments" and parts[2]:
+            return
+    raise PermissionError(f"Blocked non-allowlisted Gmail endpoint: {upper_method} {decoded_path}")
+
+
+def _gmail_api_request(client: httpx.Client, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    assert_allowed_gmail_api_request(method, url)
+    return client.request(method, url, **kwargs)
 
 
 class GmailAuthorizationRequired(IntakeError):
@@ -374,7 +438,7 @@ def token_expired(token: dict[str, Any]) -> bool:
 def exchange_google_token(form: dict[str, Any]) -> dict[str, Any]:
     with httpx.Client(timeout=30) as client:
         try:
-            response = client.post(GOOGLE_OAUTH_TOKEN_URL, data=form)
+            response = _gmail_api_request(client, "POST", GOOGLE_OAUTH_TOKEN_URL, data=form)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             try:
@@ -544,8 +608,12 @@ def gmail_oauth_start(config_path: Path, *, purpose: str = "drafts") -> dict[str
 def _gmail_account_hash(access_token: str) -> str:
     # Used only with a granted read scope; the address is never exposed or retained.
     with httpx.Client(timeout=20) as client:
-        response = client.get("https://gmail.googleapis.com/gmail/v1/users/me/profile",
-                              headers={"Authorization": f"Bearer {access_token}"})
+        response = _gmail_api_request(
+            client,
+            "GET",
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
         response.raise_for_status()
         address = str(response.json().get("emailAddress") or "").strip().casefold()
     if not address or "@" not in address:
@@ -710,7 +778,9 @@ def probe_gmail_live_auth(config_path: Path, *, force_refresh: bool = False) -> 
         granted = _granted_scopes(latest_token)
         if granted & {GMAIL_READONLY_SCOPE, GMAIL_MODIFY_SCOPE, "https://mail.google.com/"}:
             with httpx.Client(timeout=8) as client:
-                resp = client.get(
+                resp = _gmail_api_request(
+                    client,
+                    "GET",
                     "https://gmail.googleapis.com/gmail/v1/users/me/profile",
                     headers={"Authorization": f"Bearer {access_token}"},
                 )
@@ -877,7 +947,9 @@ def create_gmail_draft_from_payload(payload: dict[str, Any], config_path: Path) 
     access_token, _token = gmail_access_token(config_path)
     with httpx.Client(timeout=60) as client:
         try:
-            response = client.post(
+            response = _gmail_api_request(
+                client,
+                "POST",
                 GMAIL_DRAFTS_CREATE_URL,
                 headers={"Authorization": f"Bearer {access_token}"},
                 json=request_body,
@@ -1060,7 +1132,9 @@ def verify_gmail_draft_exists(payload: dict[str, Any], config_path: Path) -> dic
     access_token, _token = gmail_access_token(config_path)
     with httpx.Client(timeout=30) as client:
         try:
-            response = client.get(
+            response = _gmail_api_request(
+                client,
+                "GET",
                 gmail_draft_get_url(draft_id),
                 headers={"Authorization": f"Bearer {access_token}"},
                 params=[

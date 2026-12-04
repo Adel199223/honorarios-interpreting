@@ -52,14 +52,15 @@ class PdfRulesTests(unittest.TestCase):
         reader = PdfReader(target)
         self.assertEqual(len(reader.pages), 1)
         text = reader.pages[0].extract_text()
-        for expected in ('100/26.0TSTXX', '15/01/2026', 'Example Police Station', '12 km',
-                         'EXAMPLE_IBAN', '16 de janeiro de 2026', 'Example Interpreter'):
+        for expected in ('100/26.0TSTXX', '15/01/2026', 'Example Police Station', '12 Km',
+                         'EXAMPLE_IBAN', '16 de janeiro de 2026', 'Example Interpreter',
+                         'Melhores cumprimentos,', 'Espera deferimento', 'O requerente'):
             with self.subTest(expected=expected):
                 self.assertIn(expected, text)
 
     def test_actual_pdf_preserves_distinct_payment_host_and_confirmed_service_date_without_optional_phrase(self):
         self.intake.update(
-            addressee='Exmo. Senhor Procurador da República\nFictional Payment Court',
+            addressee='Exmo. Sr. Procurador da República\nFictional Payment Court',
             payment_entity='Fictional Payment Court',
             service_entity='Polícia Judiciária',
             service_entity_type='police', entities_differ=True,
@@ -110,11 +111,17 @@ class PdfRulesTests(unittest.TestCase):
         self.assertIn('na Esquadra de Example City', rendered.service_paragraph)
         self.assertNotIn('na na ', rendered.service_paragraph)
 
-    def test_transport_is_optional_and_service_period_is_explicit(self):
+    def test_transport_is_optional_and_service_hours_remain_omitted(self):
         self.intake.update(claim_transport=False, service_period_label='manhã', service_start_time='09:00', service_end_time='11:00')
         rendered = build_rendered_request(self.intake, self.profile)
         self.assertIsNone(rendered.transport_paragraph)
-        self.assertIn('das 09:00 às 11:00', rendered.service_paragraph)
+        self.assertNotIn('09:00', rendered.service_paragraph)
+        self.assertNotIn('11:00', rendered.service_paragraph)
+        target = self.root / 'omitted-hours.pdf'
+        generate_pdf(rendered, target)
+        text = PdfReader(target).pages[0].extract_text()
+        self.assertNotIn('09:00', text)
+        self.assertNotIn('11:00', text)
 
     def test_one_sided_time_is_rejected(self):
         self.intake.update(service_start_time='09:00')

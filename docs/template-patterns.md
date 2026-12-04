@@ -80,27 +80,18 @@ Keep real personal profile data private in ignored `config/profiles.local.json`.
 
 Do not confuse personal profiles with service profiles. Personal profiles describe the requester/payment/travel identity; service profiles in local `data/service-profiles.json` describe recurring service patterns, payment entities, recipients, service wording, and transport defaults. Public checkouts use `data/service-profiles.example.json` as the sanitized fallback.
 
-## Interpreting Body
+## Interpreting Body (Canonical Immutable Invariant — `interprete_canonical_v1`)
 
-Base wording:
-
-```text
-Venho, por este meio, requerer o pagamento dos honorários devidos, em virtude de ter sido nomeado intérprete no âmbito do processo acima identificado, no dia {service_date}.
-```
-
-The `{service_date}` must come from the actual interpreting service date. For photographed documents, the date may come from visible image metadata (`photo_metadata_date`) when the document text contains only a procedural/document timestamp.
-
-When the service place is known:
+The authoritative Portuguese template (`CANONICAL_TEMPLATE_VERSION = "interprete_canonical_v1"`, verified against the 25 January 2023 reference precedent and locked in `tests/test_canonical_template.py`) uses exact fixed wording, Helvetica `11.5pt` compact A4 layout, right-indented addressee (`Exmo. Sr.` / `Exma. Sra.`), and NO working hours or handwritten signature rule lines:
 
 ```text
-..., no dia {service_date}, em {service_place}.
+Venho por este meio requerer o pagamento dos honorários devidos, em virtude de ter sido nomeado intérprete no âmbito do processo acima identificado no dia {service_date_dd_mm_yyyy}, no {service_place}, bem como o pagamento das despesas de transporte entre {origin} e {destination}, tendo dispensado {km_outbound} Km para a ida e {km_return} Km para a volta.
 ```
 
-When the declaration gives a time period, include it immediately after the date:
+Rules for the canonical body and optional clauses:
 
-```text
-..., no dia {service_date}, no período das {service_start_time} às {service_end_time}, em {service_place}.
-```
+- Working hours (`service_start_time` / `service_end_time`) may still be recorded as duplicate/period disambiguation metadata (`validate_service_time_pair`), **never** rendered into the PDF text or closing lines.
+- Same-court redundancy is suppressed when payment and service entities are the same court; when `entities_differ` is true (GNR, PSP, PJ, hospital/medical-legal office), the physical service location is kept inline.
 
 For police/GNR/PSP contexts:
 
@@ -136,60 +127,32 @@ If the inspector name is missing, omit it without asking.
 
 ## Transport Pattern
 
-Most interpreting requests include transport expenses:
-
-```text
-Mais requer o pagamento das despesas de transporte entre Marmelar e Beja, tendo percorrido 39 km para a ida e 39 km para a volta.
-```
-
-Alternative wording:
-
-```text
-..., 42 km em cada sentido.
-```
-
-Use `round_trip_phrase` from the intake when a particular precedent needs one wording. Default to `para a ida e ... para a volta`.
+Transport reimbursement joins seamlessly onto the canonical interpreting sentence via `, bem como o pagamento das despesas de transporte entre {origin} e {destination}, tendo dispensado {km_outbound} Km para a ida e {km_return} Km para a volta.` (or `, em cada sentido` when configured; travel-only claims retain their dedicated travel-only wording without VAT/IRS).
 
 ## IVA, IRS, And IBAN
 
-Observed variants:
+Authoritative canonical lines (`interprete_canonical_v1`):
 
 ```text
 Este serviço inclui a taxa IVA de 23% e não tem retenção de IRS.
+
+O Pagamento deverá ser efetuado para o seguinte IBAN: {iban}
 ```
 
-```text
-Este serviço inclui a taxa de IVA de 23% e não está sujeito a retenção de IRS.
-```
-
-Use the configured default in `config/profile.json`, unless a future precedent shows that a specific court needs a different phrase.
-
-Payment line:
-
-```text
-O pagamento deverá ser efetuado para o seguinte IBAN: {iban}
-```
+Use the configured personal profile IBAN and tax wording in `config/profile.json` / `config/profiles.local.json`, normalizing legacy drifted `não está sujeito` variants automatically.
 
 ## Closing
 
-Observed closings:
+Authoritative canonical closing (left greeting followed by centered block without comma before the day and without any signature rule line):
 
 ```text
 Melhores cumprimentos,
+
+                Espera deferimento
+          {city} {day} de {month} de {year}
+
+                   O requerente
+                 {applicant_name}
 ```
 
-```text
-Pede deferimento,
-```
-
-```text
-Espera deferimento,
-```
-
-Common date line:
-
-```text
-Beja, 5 de fevereiro de 2026
-```
-
-The closing date is the document date, not the service date, unless the source explicitly says the service happened on the same day.
+The closing city comes from the resolved court/service city or explicit profile setting (never silent default to a fixed city or origin when photo city routing is unresolved). The closing date is the document date, not the service date, unless the source explicitly says the service happened on the same day.

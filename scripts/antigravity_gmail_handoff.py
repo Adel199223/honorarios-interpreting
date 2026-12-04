@@ -19,6 +19,16 @@ except ModuleNotFoundError:
 
 DEFAULT_BODY_DIR = ROOT / "tmp" / "gmail-handoff-bodies"
 FORBIDDEN_CMD_UNSPACED_META = re.compile(r"(?<!\s)[&|<>](?!\s)")
+_FORBIDDEN_CLI_GMAIL_ACTIONS = re.compile(
+    r"\bgmail\s+mutate\s+(?:send|send-draft|send-with-attachment|reply|forward|trash|delete-draft)\b",
+    re.IGNORECASE,
+)
+
+
+def assert_draft_only_gmail_cli_command(command: str) -> None:
+    text = str(command or "").strip()
+    if _FORBIDDEN_CLI_GMAIL_ACTIONS.search(text) or not re.search(r"\bgmail\s+mutate\s+create-draft\b", text):
+        raise PermissionError("Antigravity handoff allows only draft creation (`gmail mutate create-draft`).")
 
 
 def _ps_single_quote(value: str) -> str:
@@ -86,6 +96,7 @@ def build_antigravity_gmail_handoff(
         f"--body-file {_ps_single_quote(str(body_file))} "
         f"{file_flags}"
     ).strip()
+    assert_draft_only_gmail_cli_command(cli_command)
     powershell_command = f'$env:AGY_UNATTENDED = "1"; {cli_command}'
     followup_record_command = (
         ".\\.venv311\\Scripts\\python.exe scripts/record_gmail_draft.py "

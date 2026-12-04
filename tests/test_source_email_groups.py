@@ -1140,24 +1140,24 @@ class ManualVisitEmailTests(unittest.TestCase):
             'case_number': '890/26.0TSTXX', 'service_date': '2026-02-13', 'payment_entity': payer})
         self.assertEqual(created.status_code, 200, created.text)
         intake = created.json()['intake']
-        self.assertEqual(intake['addressee'], f'Exmo. Senhor Juiz de Direito\n{payer}')
+        self.assertEqual(intake['addressee'], f'Exmo. Sr. Juiz de Direito\n{payer}')
         # A held request made by the old form has no title; ordinary re-review repairs it.
         intake.pop('addressee')
         reviewed = client.post('/api/review', json={'intake': intake}).json()
         self.assertEqual(reviewed['status'], 'ready', reviewed)
-        self.assertIn('Exmo. Senhor Juiz de Direito', reviewed['draft_text'])
+        self.assertIn('Exmo. Sr. Juiz de Direito', reviewed['draft_text'])
         payload = {'intakes': [reviewed['effective_intake']], 'email_grouping': 'individual'}
         checked = client.post('/api/prepare/preflight', json=payload).json()
         self.assertEqual(checked['status'], 'ready', checked)
         prepared = client.post('/api/prepare', json={**payload, 'preflight_review': checked['preflight_review']})
         self.assertEqual(prepared.status_code, 200, prepared.text)
         text = '\n'.join(page.extract_text() for page in PdfReader(prepared.json()['items'][0]['pdf']).pages)
-        self.assertIn('Exmo. Senhor Juiz de Direito', text)
+        self.assertIn('Exmo. Sr. Juiz de Direito', text)
         self.assertIn(payer, text)
 
     def test_missing_manual_title_distinguishes_mp_and_preserves_custom_or_noncourt(self):
         for payer, custom, expected in [
-            ('Ministério Público de Fictional City', '', 'Exmo. Senhor Procurador da República\nMinistério Público de Fictional City'),
+            ('Ministério Público de Fictional City', '', 'Exmo. Sr. Procurador da República\nMinistério Público de Fictional City'),
             ('Tribunal de Fictional City', 'Exma. Senhora Juíza\nCustom chamber', 'Exma. Senhora Juíza\nCustom chamber'),
             ('Fictional Private Office', '', ''),
         ]:

@@ -7,7 +7,7 @@
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="{{ base_path | default('') }}/static/style.css?v={{ asset_version }}">
   </head>
-  <body data-ui-variant="qt" data-interpretation-review-drawer="closed" data-base-path="{{ base_path | default('') }}">
+  <body data-ui-variant="qt" data-interpretation-review-drawer="closed" data-base-path="{{ base_path | default('') }}" data-embedded="{{ 'true' if embedded else 'false' }}">
     <div class="app-shell">
       <aside class="sidebar">
         <div class="sidebar-brand">

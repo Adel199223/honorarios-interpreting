@@ -95,7 +95,12 @@ def build_honorarios_ui_router(*, mount_prefix: str = "") -> APIRouter:
     @ui_router.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> HTMLResponse:
         base_path = _request_base_path(request, mount_prefix)
-        return templates.TemplateResponse(request, "index.html", {"asset_version": static_asset_version(), "base_path": base_path})
+        embedded = str(request.query_params.get("embedded") or "").strip().lower() in {"1", "true", "yes"}
+        return templates.TemplateResponse(
+            request,
+            "index.html",
+            {"asset_version": static_asset_version(), "base_path": base_path, "embedded": embedded},
+        )
 
     @ui_router.get("/google-photos/connected", response_class=HTMLResponse)
     @ui_router.get("/google-photos/connection-error", response_class=HTMLResponse)

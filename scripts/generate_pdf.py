@@ -11,18 +11,33 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
 try:
-    from scripts.entity_rules import build_service_place_clause, has_pj_host_building, normalize_text, resolve_entities, source_mentions_pj_context
+    from scripts.entity_rules import (
+        build_service_place_clause,
+        has_pj_host_building,
+        is_non_court_service_type,
+        normalize_text,
+        resolve_entities,
+        source_mentions_pj_context,
+    )
     from scripts.request_identity import normalize_case_number, normalize_period_label
     from scripts.source_classification import classify_source_work, detect_translation_source, format_translation_rejection
     from scripts.claim_options import ClaimError, validate_claims
 except ModuleNotFoundError:
-    from entity_rules import build_service_place_clause, has_pj_host_building, normalize_text, resolve_entities, source_mentions_pj_context
+    from entity_rules import (
+        build_service_place_clause,
+        has_pj_host_building,
+        is_non_court_service_type,
+        normalize_text,
+        resolve_entities,
+        source_mentions_pj_context,
+    )
     from request_identity import normalize_case_number, normalize_period_label
     from source_classification import classify_source_work, detect_translation_source, format_translation_rejection
     from claim_options import ClaimError, validate_claims
@@ -37,6 +52,15 @@ DEFAULT_OUTPUT_DIR = ROOT / "output" / "pdf"
 DEFAULT_HTML_DIR = ROOT / "tmp" / "pdfs"
 DEFAULT_DUPLICATE_INDEX = ROOT / "data" / "duplicate-index.json"
 BLOCKING_DUPLICATE_STATUSES = {"sent", "drafted"}
+
+CANONICAL_TEMPLATE_VERSION = "interprete_canonical_v1"
+CANONICAL_CLOSING_GREETING = "Melhores cumprimentos,"
+CANONICAL_CLOSING_DEFERIMENTO = "Espera deferimento"
+CANONICAL_SIGNATURE_LABEL = "O requerente"
+CANONICAL_PAYMENT_PHRASE = "O Pagamento deverá ser efetuado para o seguinte IBAN:"
+CANONICAL_VAT_IRS_DEFAULT = "Este serviço inclui a taxa IVA de 23% e não tem retenção de IRS."
+_LEGACY_DRIFTED_VAT_IRS = "este servico inclui a taxa de iva de 23% e nao esta sujeito a retencao de irs"
+_LEGACY_DRIFTED_PAYMENT = "o pagamento devera ser efetuado para o seguinte iban"
 
 PORTUGUESE_MONTHS = {
     1: "janeiro",
@@ -74,6 +98,8 @@ class RenderedRequest:
     closing_date_long: str
     signature_label: str
     signature_name: str
+    closing_greeting: str = CANONICAL_CLOSING_GREETING
+    template_version: str = CANONICAL_TEMPLATE_VERSION
 
 
 def example_json_path(path: Path) -> Path:
@@ -159,14 +185,18 @@ def get_service_period_label(intake: dict[str, Any]) -> str:
     return str(intake.get("service_period_label") or "").strip()
 
 
-def build_service_period_clause(intake: dict[str, Any]) -> str:
+def validate_service_time_pair(intake: dict[str, Any]) -> None:
+    """Validate optional period hours for ledger identity; hours are omitted from generated PDFs."""
     start_time = str(intake.get("service_start_time") or "").strip()
     end_time = str(intake.get("service_end_time") or "").strip()
     if bool(start_time) != bool(end_time):
         raise IntakeError("service_start_time and service_end_time must be provided together.")
-    if not start_time:
-        return ""
-    return f", no período das {start_time} às {end_time}"
+
+
+def build_service_period_clause(intake: dict[str, Any]) -> str:
+    """Validate period bounds while keeping working hours omitted per the approved template."""
+    validate_service_time_pair(intake)
+    return ""
 
 
 def sanitize_filename(value: str) -> str:
@@ -269,10 +299,19 @@ def format_duplicate_message(record: dict[str, Any]) -> str:
     return "\n".join(details)
 
 
-def build_transport_paragraph(intake: dict[str, Any], profile: dict[str, Any]) -> str | None:
-    if not intake.get("claim_transport", False):
-        return None
+def _parse_positive_km(value: Any, field_name: str) -> str:
+    if value is None:
+        raise IntakeError(f"Missing required field: {field_name}")
+    try:
+        km = float(value)
+    except (TypeError, ValueError) as exc:
+        raise IntakeError(f"{field_name} must be a number") from exc
+    if not math.isfinite(km) or km <= 0:
+        raise IntakeError(f"{field_name} must be a positive finite number")
+    return f"{km:g}"
 
+
+def _extract_transport_parts(intake: dict[str, Any], profile: dict[str, Any]) -> tuple[str, str, str]:
     transport = intake.get("transport")
     if not isinstance(transport, dict):
         raise IntakeError("Missing required field: transport")
@@ -280,33 +319,123 @@ def build_transport_paragraph(intake: dict[str, Any], profile: dict[str, Any]) -
     origin = str(transport.get("origin") or profile.get("default_origin") or "").strip()
     destination = str(transport.get("destination") or "").strip()
     km_one_way = transport.get("km_one_way")
+    km_return_raw = transport.get("km_return")
     round_trip_phrase = str(transport.get("round_trip_phrase") or "ida_volta").strip()
 
     if not origin:
         raise IntakeError("Missing required field: transport.origin")
     if not destination:
         raise IntakeError("Missing required field: transport.destination")
-    if km_one_way is None:
-        raise IntakeError("Missing required field: transport.km_one_way")
 
-    try:
-        km = float(km_one_way)
-    except (TypeError, ValueError) as exc:
-        raise IntakeError("transport.km_one_way must be a number") from exc
-    if not math.isfinite(km) or km <= 0:
-        raise IntakeError("transport.km_one_way must be a positive finite number")
+    km_out_text = _parse_positive_km(km_one_way, "transport.km_one_way")
+    km_ret_text = _parse_positive_km(km_return_raw, "transport.km_return") if km_return_raw not in (None, "") else km_out_text
 
-    km_text = f"{km:g}"
-    if round_trip_phrase == "cada_sentido":
-        distance_text = f"{km_text} km em cada sentido"
+    if round_trip_phrase == "cada_sentido" and km_out_text == km_ret_text:
+        distance_text = f"{km_out_text} Km em cada sentido"
     else:
-        distance_text = f"{km_text} km para a ida e {km_text} km para a volta"
+        distance_text = f"{km_out_text} Km para a ida e {km_ret_text} Km para a volta"
+    return origin, destination, distance_text
 
-    lead = "Mais requer" if intake.get('claim_interpreting', True) else "Requer"
+
+def build_transport_clause(intake: dict[str, Any], profile: dict[str, Any]) -> str:
+    if not intake.get("claim_transport", False):
+        return ""
+    origin, destination, distance_text = _extract_transport_parts(intake, profile)
     return (
-        f"{lead} o pagamento das despesas de transporte entre "
-        f"{origin} e {destination}, tendo percorrido {distance_text}."
+        f", bem como o pagamento das despesas de transporte entre "
+        f"{origin} e {destination}, tendo dispensado {distance_text}"
     )
+
+
+def build_transport_paragraph(intake: dict[str, Any], profile: dict[str, Any]) -> str | None:
+    if not intake.get("claim_transport", False):
+        return None
+    if intake.get("claim_interpreting", True):
+        # Integrated directly into the canonical interpreting paragraph.
+        return None
+    origin, destination, distance_text = _extract_transport_parts(intake, profile)
+    return (
+        f"Requer o pagamento das despesas de transporte entre "
+        f"{origin} e {destination}, tendo dispensado {distance_text}."
+    )
+
+
+def _normalize_canonical_vat_irs(raw_phrase: str) -> str:
+    cleaned = raw_phrase.strip()
+    folded = normalize_text(cleaned).strip().rstrip(".")
+    if folded == _LEGACY_DRIFTED_VAT_IRS:
+        return CANONICAL_VAT_IRS_DEFAULT
+    return cleaned
+
+
+def _normalize_canonical_payment_phrase(raw_phrase: str) -> str:
+    cleaned = raw_phrase.strip()
+    folded = normalize_text(cleaned).strip().rstrip(":")
+    if folded == _LEGACY_DRIFTED_PAYMENT:
+        return CANONICAL_PAYMENT_PHRASE
+    return cleaned
+
+
+def _normalize_canonical_closing_phrase(raw_phrase: str) -> str:
+    cleaned = raw_phrase.strip()
+    folded = normalize_text(cleaned).strip().rstrip(",.")
+    if not folded or folded in {"pede deferimento", "espera deferimento"}:
+        return CANONICAL_CLOSING_DEFERIMENTO
+    return cleaned
+
+
+def _normalize_canonical_signature_label(raw_label: str) -> str:
+    cleaned = raw_label.strip()
+    folded = normalize_text(cleaned).strip().rstrip(",.")
+    if not folded or folded == "o requerente":
+        return CANONICAL_SIGNATURE_LABEL
+    return cleaned
+
+
+def _should_include_service_place_in_body(intake: dict[str, Any], entities: dict[str, Any]) -> bool:
+    if entities.get("entities_differ"):
+        return True
+    if source_mentions_pj_context(intake):
+        return True
+    if is_non_court_service_type(str(entities.get("service_entity_type") or "")):
+        return True
+    payment_key = normalize_text(str(entities.get("payment_entity") or "")).strip()
+    place = str(intake.get("service_place") or "").strip()
+    place_key = normalize_text(place).strip()
+    if place_key and payment_key and place_key != payment_key and payment_key not in place_key and place_key not in payment_key:
+        return True
+    return False
+
+
+def format_rendered_request_text(rendered: RenderedRequest) -> str:
+    """Return the canonical plain-text representation matching the rendered PDF."""
+    lines = [
+        f"Número de processo: {rendered.case_number}",
+        "",
+        rendered.addressee,
+        "",
+        f"Nome: {rendered.applicant_name}",
+        f"Morada: {rendered.address}",
+        "",
+        rendered.service_paragraph,
+        "",
+    ]
+    if rendered.transport_paragraph:
+        lines.extend([rendered.transport_paragraph, ""])
+    if rendered.vat_irs_phrase:
+        lines.extend([rendered.vat_irs_phrase, ""])
+    lines.extend([
+        f"{rendered.payment_phrase} {rendered.iban}",
+        "",
+        rendered.closing_greeting,
+        "",
+        rendered.closing_phrase,
+        f"{rendered.closing_city} {rendered.closing_date_long}",
+        "",
+        rendered.signature_label,
+        rendered.signature_name,
+    ])
+    return "\n".join(lines)
 
 
 def build_rendered_request(intake: dict[str, Any], profile: dict[str, Any]) -> RenderedRequest:
@@ -350,14 +479,19 @@ def build_rendered_request(intake: dict[str, Any], profile: dict[str, Any]) -> R
     else:
         raise IntakeError("Missing required field: closing_date")
 
+    validate_service_time_pair(intake)
+
     if interpreting:
-        service_place_clause = build_service_place_clause(intake, service_entity)
-        service_period_clause = build_service_period_clause(intake)
+        place_suffix = (
+            f", {build_service_place_clause(intake, service_entity)}"
+            if _should_include_service_place_in_body(intake, entities)
+            else ""
+        )
+        travel_clause = build_transport_clause(intake, profile)
         service_paragraph = (
-            "Venho, por este meio, requerer o pagamento dos honorários devidos, "
+            "Venho por este meio requerer o pagamento dos honorários devidos, "
             "em virtude de ter sido nomeado intérprete no âmbito do processo acima "
-            f"identificado, no dia {format_numeric_date(service_date)}{service_period_clause}, "
-            f"{service_place_clause}."
+            f"identificado, no dia {format_numeric_date(service_date)}{place_suffix}{travel_clause}."
         )
     else:
         # A service/profile clause may assert that a diligence took place. Use
@@ -369,6 +503,13 @@ def build_rendered_request(intake: dict[str, Any], profile: dict[str, Any]) -> R
             f"intérprete {location}, no âmbito do processo acima identificado."
         )
 
+    vat_irs_phrase = _normalize_canonical_vat_irs(require_text(profile, "vat_irs_phrase")) if interpreting else ""
+    payment_phrase = _normalize_canonical_payment_phrase(require_text(profile, "payment_phrase"))
+    closing_phrase = _normalize_canonical_closing_phrase(
+        str(intake.get("closing_phrase") or profile.get("default_closing_phrase") or CANONICAL_CLOSING_DEFERIMENTO)
+    )
+    signature_label = _normalize_canonical_signature_label(str(profile.get("signature_label") or CANONICAL_SIGNATURE_LABEL))
+
     return RenderedRequest(
         case_number=case_number,
         addressee=addressee,
@@ -376,13 +517,14 @@ def build_rendered_request(intake: dict[str, Any], profile: dict[str, Any]) -> R
         address=address,
         service_paragraph=service_paragraph,
         transport_paragraph=build_transport_paragraph(intake, profile),
-        vat_irs_phrase=require_text(profile, "vat_irs_phrase") if interpreting else '',
-        payment_phrase=require_text(profile, "payment_phrase"),
+        vat_irs_phrase=vat_irs_phrase,
+        payment_phrase=payment_phrase,
         iban=iban,
-        closing_phrase=str(intake.get("closing_phrase") or profile.get("default_closing_phrase") or "Pede deferimento,").strip(),
+        closing_greeting=CANONICAL_CLOSING_GREETING,
+        closing_phrase=closing_phrase,
         closing_city=closing_city,
         closing_date_long=format_long_date(closing_date),
-        signature_label=str(profile.get("signature_label") or "O Requerente,").strip(),
+        signature_label=signature_label,
         signature_name=str(profile.get("signature_name") or applicant_name).strip(),
     )
 
@@ -396,18 +538,24 @@ def render_html(template_path: Path, rendered: RenderedRequest, output_path: Pat
         "address": rendered.address,
         "service_paragraph": rendered.service_paragraph,
         "transport_paragraph": f"<p>{html.escape(rendered.transport_paragraph)}</p>" if rendered.transport_paragraph else "",
+        "vat_irs_paragraph": f"<p>{html.escape(rendered.vat_irs_phrase)}</p>" if rendered.vat_irs_phrase else "",
         "vat_irs_phrase": rendered.vat_irs_phrase,
         "payment_phrase": rendered.payment_phrase,
         "iban": rendered.iban,
+        "closing_greeting": rendered.closing_greeting,
         "closing_phrase": rendered.closing_phrase,
         "closing_city": rendered.closing_city,
         "closing_date_long": rendered.closing_date_long,
         "signature_label": rendered.signature_label,
         "signature_name": rendered.signature_name,
     }
+    raw_html_keys = {"addressee", "transport_paragraph", "vat_irs_paragraph"}
     content = template
     for key, value in values.items():
-        content = content.replace("{{ " + key + " }}", html.escape(str(value)) if key != "addressee" and key != "transport_paragraph" else str(value))
+        content = content.replace(
+            "{{ " + key + " }}",
+            str(value) if key in raw_html_keys else html.escape(str(value)),
+        )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
 
@@ -424,7 +572,7 @@ def generate_pdf(rendered: RenderedRequest, output_path: Path) -> None:
         pagesize=A4,
         rightMargin=24 * mm,
         leftMargin=24 * mm,
-        topMargin=28 * mm,
+        topMargin=26 * mm,
         bottomMargin=24 * mm,
         title="Requerimento de Honorários",
         author=rendered.applicant_name,
@@ -433,27 +581,74 @@ def generate_pdf(rendered: RenderedRequest, output_path: Path) -> None:
     base = ParagraphStyle(
         "HonorariosBody",
         parent=styles["Normal"],
-        fontName="Times-Roman",
-        fontSize=12,
-        leading=17,
-        spaceAfter=9,
+        fontName="Helvetica",
+        fontSize=11.5,
+        leading=15.5,
+        spaceAfter=10,
     )
     process_style = ParagraphStyle(
         "Process",
         parent=base,
-        spaceAfter=24,
+        spaceAfter=18,
     )
-    block_style = ParagraphStyle(
-        "Block",
+    addressee_style = ParagraphStyle(
+        "Addressee",
+        parent=base,
+        leftIndent=70 * mm,
+        alignment=TA_LEFT,
+        leading=14.5,
+        spaceAfter=18,
+    )
+    identity_line_style = ParagraphStyle(
+        "IdentityLine",
+        parent=base,
+        spaceAfter=2,
+    )
+    identity_last_style = ParagraphStyle(
+        "IdentityLast",
+        parent=base,
+        spaceAfter=16,
+    )
+    body_block_style = ParagraphStyle(
+        "BodyBlock",
+        parent=base,
+        spaceAfter=14,
+    )
+    greeting_style = ParagraphStyle(
+        "Greeting",
         parent=base,
         spaceAfter=18,
+    )
+    centered_tight_style = ParagraphStyle(
+        "CenteredTight",
+        parent=base,
+        alignment=TA_CENTER,
+        spaceAfter=2,
+    )
+    centered_block_style = ParagraphStyle(
+        "CenteredBlock",
+        parent=base,
+        alignment=TA_CENTER,
+        spaceAfter=18,
+    )
+    signature_label_style = ParagraphStyle(
+        "SignatureLabel",
+        parent=base,
+        alignment=TA_CENTER,
+        spaceAfter=4,
+    )
+    signature_name_style = ParagraphStyle(
+        "SignatureName",
+        parent=base,
+        alignment=TA_CENTER,
+        spaceAfter=0,
     )
 
     story = [
         paragraph(f"Número de processo: {rendered.case_number}", process_style),
-        paragraph(rendered.addressee, block_style),
-        paragraph(f"Nome: {rendered.applicant_name}", base),
-        paragraph(f"Morada: {rendered.address}", block_style),
+        paragraph(rendered.addressee, addressee_style),
+        paragraph(f"Nome: {rendered.applicant_name}", identity_line_style),
+        paragraph(f"Morada: {rendered.address}", identity_last_style),
         paragraph(rendered.service_paragraph, base),
     ]
 
@@ -462,15 +657,15 @@ def generate_pdf(rendered: RenderedRequest, output_path: Path) -> None:
 
     if rendered.vat_irs_phrase:
         story.append(paragraph(rendered.vat_irs_phrase, base))
+
     story.extend(
         [
-            paragraph(f"{rendered.payment_phrase} {rendered.iban}", block_style),
-            Spacer(1, 26),
-            paragraph(rendered.closing_phrase, base),
-            paragraph(f"{rendered.closing_city}, {rendered.closing_date_long}", block_style),
-            Spacer(1, 26),
-            paragraph(rendered.signature_label, base),
-            paragraph(rendered.signature_name, base),
+            paragraph(f"{rendered.payment_phrase} {rendered.iban}", body_block_style),
+            paragraph(rendered.closing_greeting, greeting_style),
+            paragraph(rendered.closing_phrase, centered_tight_style),
+            paragraph(f"{rendered.closing_city} {rendered.closing_date_long}", centered_block_style),
+            paragraph(rendered.signature_label, signature_label_style),
+            paragraph(rendered.signature_name, signature_name_style),
         ]
     )
 

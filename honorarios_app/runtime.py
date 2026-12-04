@@ -55,11 +55,11 @@ def synthetic_profile() -> dict[str, Any]:
         "address": "Example Street 1, 1000-000 Example City",
         "default_origin": "Example City",
         "iban": "EXAMPLE0000000000000000000",
-        "vat_irs_phrase": "Este serviço inclui a taxa de IVA de 23% e não está sujeito a retenção de IRS.",
-        "payment_phrase": "O pagamento deverá ser efetuado para o seguinte IBAN:",
+        "vat_irs_phrase": "Este serviço inclui a taxa IVA de 23% e não tem retenção de IRS.",
+        "payment_phrase": "O Pagamento deverá ser efetuado para o seguinte IBAN:",
         "default_closing_city": "Example City",
-        "default_closing_phrase": "Pede deferimento,",
-        "signature_label": "O Requerente,",
+        "default_closing_phrase": "Espera deferimento",
+        "signature_label": "O requerente",
         "signature_name": "Example Interpreter",
     }
 
@@ -110,7 +110,7 @@ def synthetic_service_profiles() -> dict[str, Any]:
             "description": "Synthetic in-person interpreting service profile.",
             "defaults": {
                 "service_date_source": "user_confirmed",
-                "addressee": "Exmo. Senhor Procurador da República\nExample Court",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
                 "payment_entity": "Example Court",
                 "service_entity": "Example Police / Example Police Station",
                 "service_entity_type": "police",

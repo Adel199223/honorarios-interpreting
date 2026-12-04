@@ -1168,7 +1168,7 @@ class PhotoDefaultTests(unittest.TestCase):
 
     def test_one_capture_city_answer_resolves_court_venue_contact_and_saved_distance(self):
         self.enable(venue=True, mappings={CAPTURE_CITY: {
-            **court_record(), 'addressee': f'Exmo. Senhor Juiz de Direito\n{CAPTURE_COURT}'}})
+            **court_record(), 'addressee': f'Exmo. Sr. Juiz de Direito\n{CAPTURE_COURT}'}})
         result = self.missing_venue_upload(photo_city=None)
         self.assertEqual(self.question_fields(result), {'photo_capture_city'})
         original = copy.deepcopy(result['candidate_intake'])
@@ -1180,7 +1180,7 @@ class PhotoDefaultTests(unittest.TestCase):
         self.assertEqual(final['status'], 'ready', final)
         intake = final['effective_intake']
         self.assertEqual(intake['payment_entity'], CAPTURE_COURT)
-        self.assertEqual(intake['addressee'], f'Exmo. Senhor Juiz de Direito\n{CAPTURE_COURT}')
+        self.assertEqual(intake['addressee'], f'Exmo. Sr. Juiz de Direito\n{CAPTURE_COURT}')
         self.assertNotIn('Procurador', final['draft_text'])
         self.assertEqual(intake['service_place'], CAPTURE_COURT)
         self.assertEqual(final['recipient'], CAPTURE_RECIPIENT)
@@ -1200,8 +1200,8 @@ class PhotoDefaultTests(unittest.TestCase):
 
     def test_numbered_payment_entity_uses_judge_for_court_and_prosecutor_for_mp(self):
         self.enable(venue=True)
-        for payer, title in ((CAPTURE_COURT, 'Exmo. Senhor Juiz de Direito'),
-                             ('Ministério Público de Capture City', 'Exmo. Senhor Procurador da República')):
+        for payer, title in ((CAPTURE_COURT, 'Exmo. Sr. Juiz de Direito'),
+                             ('Ministério Público de Capture City', 'Exmo. Sr. Procurador da República')):
             with self.subTest(payer=payer):
                 candidate = self.missing_venue_upload(photo_city='Unknown City')['candidate_intake']
                 apply_answer_to_intake(candidate, 'payment_entity', payer)
@@ -1719,7 +1719,7 @@ class PhotoDefaultTests(unittest.TestCase):
                     candidate.pop('photo_defaults_applied', None)
                 review = review_intake_with_profile_evidence(candidate, self.paths)
                 self.assertEqual(review['status'], 'ready', review)
-                self.assertEqual(review['intake']['addressee'], 'Exmo. Senhor Juiz de Direito\nTribunal de New City')
+                self.assertEqual(review['intake']['addressee'], 'Exmo. Sr. Juiz de Direito\nTribunal de New City')
                 self.assertEqual(review['recipient'], 'new@' + COURT_DOMAIN)
                 self.assertEqual(review['intake']['service_place'], candidate['service_place'])
                 self.assertNotIn('Procurador', review['draft_text'])
@@ -1750,7 +1750,7 @@ class PhotoDefaultTests(unittest.TestCase):
         self.assertFalse(review['intake'].get('recipient_email'))
         self.assertFalse(review['intake'].get('court_email'))
         self.assertIn('recipient_email', {row['field'] for row in review['questions']})
-        self.assertEqual(review['intake']['addressee'], f'Exmo. Senhor Juiz de Direito\n{CAPTURE_COURT}')
+        self.assertEqual(review['intake']['addressee'], f'Exmo. Sr. Juiz de Direito\n{CAPTURE_COURT}')
 
     def test_cleared_ordinary_venue_asks_neutral_question_and_pj_keeps_specific_question(self):
         self.enable(venue=True)

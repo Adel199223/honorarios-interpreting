@@ -2909,3 +2909,31 @@ pre {
 #camera-selected-source { width: 100%; margin: 0; overflow-wrap: anywhere; }
 .claim-choice-card select { width: 100%; max-width: 34rem; }
 .source-travel-choice { margin: 0.8rem 0; padding: 0.8rem; border: 1px solid var(--panel-border); border-radius: 0.6rem; }
+
+body[data-embedded="true"] .app-shell {
+  grid-template-columns: 232px minmax(0, 1fr);
+}
+body[data-embedded="true"] .sidebar {
+  padding: 16px;
+  gap: 16px;
+}
+body[data-embedded="true"] .sidebar-brand {
+  padding: 10px 10px 8px;
+}
+body[data-embedded="true"] .brand-glyph {
+  display: none;
+}
+body[data-embedded="true"] .sidebar-brand h1 {
+  font-size: 1.05rem;
+}
+@media (max-width: 900px) {
+  body[data-embedded="true"] .app-shell {
+    grid-template-columns: 1fr;
+  }
+  body[data-embedded="true"] .sidebar {
+    position: static;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--panel-border);
+  }
+}

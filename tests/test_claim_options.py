@@ -187,8 +187,8 @@ class ClaimOptionsTests(unittest.TestCase):
         row.update(service_period_label='manhã', service_start_time='09:00', service_end_time='11:00')
         rendered, text = self.rendered_text(row)
         for value in ('compareci na qualidade de intérprete', '15/01/2026', 'Example Police Station',
-                      'despesas de transporte', '12 km', self.profile['signature_name'], self.profile['iban'],
-                      self.profile['payment_phrase'], self.profile['address']):
+                      'despesas de transporte', '12 Km', self.profile['signature_name'], self.profile['iban'],
+                      'O Pagamento deverá ser efetuado para o seguinte IBAN:', self.profile['address']):
             self.assertIn(value, text)
         for value in ('honorários devidos', 'diligência realizada', 'serviço de interpretação prestado',
                       'IVA', 'IRS', '09:00', '11:00', 'não prestei'):
@@ -231,8 +231,8 @@ class ClaimOptionsTests(unittest.TestCase):
         self.assertEqual(reviewed['effective_intake']['transport']['km_one_way'], 150)
         prepared = prepare_intakes([row], self.paths)
         text = '\n'.join(page.extract_text() for page in PdfReader(prepared['items'][0]['pdf']).pages)
-        self.assertIn('150 km', text)
-        self.assertNotIn('400 km', text)
+        self.assertIn('150 Km', text)
+        self.assertNotIn('400 Km', text)
 
     def test_profile_distance_uses_specific_venue_locality_and_rejects_partial_city(self):
         profile = {'travel_distances_by_city': {'Vila Fictícia': 400, 'Vila Fictícia do Sul': 150}}

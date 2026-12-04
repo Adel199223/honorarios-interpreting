@@ -1,5 +1,16 @@
 # Next Thread Handoff
 
+## Canonical template restoration, draft-only hardening, and unified integration — 2026-12-04
+
+- **Git checkpoints & isolation**:
+  - Honorários branch `feat/honorarios-template-and-integration` above `fd436aa`.
+  - LegalPDF Translate isolated worktree branch `feat/legalpdf-honorarios-integration` (`~/.codex/worktrees/honorarios-integration/legalpdf_translate`), leaving canonical `main` (`380c38d`) and production databases/ledgers completely untouched.
+- **Immutable canonical interpreting fee template (`CANONICAL_TEMPLATE_VERSION = "interprete_canonical_v1"`)**: Restored exact wording, Helvetica `11.5pt` compact A4 layout, inline transport phrasing, centered closing block without comma (`Espera deferimento` / `{city} {day} de {month} de {year}` / `O requerente` / typed name), and zero working hours or handwritten signature line across `scripts/generate_pdf.py`, HTML templates, `honorarios_app/`, and LegalPDF Translate `src/legalpdf_translate/honorarios_docx.py` (`tests/test_canonical_template.py`).
+- **Independent email corroboration & Gmail transport boundary**: `honorarios_app/ai_recovery.py` blocks uncorroborated same-model AI emails unless independently found in deterministic text or local `Windows.Media.Ocr`; `honorarios_app/gmail_draft_api.py`, `gmail_sent_sync.py`, and `scripts/antigravity_gmail_handoff.py` enforce URL/method/CLI allowlists blocking all send/delete/trash routes before network calls (`tests/test_gmail_draft_only_security.py`).
+- **Unified Translate integration & validation**: Honorários now mounts under `/honorarios` (live) and `/honorarios-shadow` (isolated synthetic shadow) inside LegalPDF Translate via `honorarios_mount.py`, with `?embedded=1` UI support and same-origin `postMessage` (`legalpdf:prefill-honorarios`). Full Honorários validation (`validate_dev.ps1 -Full`: 1,267 tests, isolated smokes, wheel smoke, docs check, privacy gates) passed with 0 blockers; 39-doc realistic production-preference readiness benchmark achieved `39/39` (100%) case extraction, `50%` zero-intervention photo readiness (`11/22`), `0` leaked emails, `0` critical false-ready decisions, and `$0.40`/100 docs published-rate estimate.
+- **Python runtime note**: Host `%LOCALAPPDATA%\Programs\Python\Python311` is missing stdlib `xml/dom/minidom.py` (needed by `pypdf`); `.venv-python311-psf` (complete CPython 3.11.9) provides complete stdlib support.
+- **Rollback**: Switch off `feat/honorarios-template-and-integration` -> `feat/honorarios-pre-integration-hardening` (or `LEGALPDF_HONORARIOS_DISABLED=1` in host Translate) without touching local runtime data.
+
 ## Pre-integration hardening & shared-host mount verification — 2026-12-03
 
 - **Git checkpoint & branch**: Branch `feat/honorarios-pre-integration-hardening` preserves baseline checkpoint `1be7bab` above `58a4d6c`, followed by the pre-integration hardening commit (`inference guards`, `digital_pdf_locally_corroborated`, `was_downscaled` high-res retry on `gemini-3.8-flash` `low`, prefixed sub-app mount support, and `tests/test_integration_mount.py`).

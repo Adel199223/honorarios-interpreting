@@ -61,6 +61,7 @@ from scripts.generate_pdf import (
     duplicate_record_status,
     find_duplicate_record,
     format_duplicate_message,
+    format_rendered_request_text,
     paper_submission_confirmed,
     get_service_date_value,
     load_json,
@@ -1156,8 +1157,8 @@ def _default_addressee(payment_entity: str) -> str:
     if re.search(r'\b(?:procurador|procuradora|juiz|juiza)\b', fold_match_text(entity)):
         return entity
     if classify_entity_type(entity) == 'court':
-        return f"Exmo. Senhor Juiz de Direito\n{entity}"
-    return f"Exmo. Senhor Procurador da República\n{entity}"
+        return f"Exmo. Sr. Juiz de Direito\n{entity}"
+    return f"Exmo. Sr. Procurador da República\n{entity}"
 
 
 def build_profile_proposal(candidate: dict[str, Any], profile_decision: dict[str, Any], profiles: dict[str, Any]) -> dict[str, Any]:
@@ -5639,33 +5640,7 @@ def rollback_service_profile(payload: dict[str, Any], paths: AppPaths) -> dict[s
 
 
 def rendered_request_text(rendered: RenderedRequest) -> str:
-    lines = [
-        f"Número de processo: {rendered.case_number}",
-        "",
-        rendered.addressee,
-        "",
-        f"Nome: {rendered.applicant_name}",
-        f"Morada: {rendered.address}",
-        "",
-        rendered.service_paragraph,
-        "",
-    ]
-    if rendered.transport_paragraph:
-        lines.extend([rendered.transport_paragraph, ""])
-    lines.extend([
-        rendered.vat_irs_phrase,
-        "",
-        f"{rendered.payment_phrase} {rendered.iban}",
-        "",
-        rendered.closing_phrase,
-        "",
-        f"{rendered.closing_city}, {rendered.closing_date_long}",
-        "",
-        rendered.signature_label,
-        "",
-        rendered.signature_name,
-    ])
-    return "\n".join(lines)
+    return format_rendered_request_text(rendered)
 
 
 def question_payload(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -6282,8 +6257,17 @@ def effective_intake_for_profile(intake: dict[str, Any], paths: AppPaths) -> tup
         provenance['distance_source'] = ''
     generator_profile = profile_to_generator_profile(profile, _legacy_profile_defaults(paths))
     saved_closing_city = str(_legacy_profile_defaults(paths).get("default_closing_city") or "").strip()
-    if (not str(effective.get("closing_city") or "").strip() and saved_closing_city
-            and 'closing_city' not in effective.get('review_cleared_fields', [])):
+    photo_defaults = effective.get("photo_defaults_applied") if isinstance(effective.get("photo_defaults_applied"), dict) else {}
+    closing_location_uncertain = (
+        str(photo_defaults.get("routing_status") or "").strip() in {"missing_city", "ambiguous_city"}
+        and not str(effective.get("photo_capture_city") or "").strip()
+    )
+    if (
+        not str(effective.get("closing_city") or "").strip()
+        and saved_closing_city
+        and not closing_location_uncertain
+        and 'closing_city' not in effective.get('review_cleared_fields', [])
+    ):
         effective["closing_city"] = saved_closing_city
         provenance["applied"].append("closing_city")
     return effective, generator_profile, provenance

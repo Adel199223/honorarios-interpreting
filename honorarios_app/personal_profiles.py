@@ -270,24 +270,39 @@ def vat_irs_phrase(profile: dict[str, Any], legacy_defaults: dict[str, Any] | No
     irs = _text(profile.get("irs_text") or "Sem retenção")
     if "iva" in iva.casefold() and ("irs" in iva.casefold() or "reten" in iva.casefold()):
         return iva
-    if "sem reten" in irs.casefold() or "não está sujeito" in irs.casefold() or "nao esta sujeito" in irs.casefold():
-        return f"Este serviço inclui a taxa de IVA de {iva} e não está sujeito a retenção de IRS."
-    return f"Este serviço inclui a taxa de IVA de {iva} e {irs}."
+    if "sem reten" in irs.casefold() or "não está sujeito" in irs.casefold() or "nao esta sujeito" in irs.casefold() or "não tem reten" in irs.casefold() or "nao tem reten" in irs.casefold():
+        return f"Este serviço inclui a taxa IVA de {iva} e não tem retenção de IRS."
+    return f"Este serviço inclui a taxa IVA de {iva} e {irs}."
 
 
 def profile_to_generator_profile(profile: dict[str, Any], legacy_defaults: dict[str, Any] | None = None) -> dict[str, Any]:
     legacy = legacy_defaults if isinstance(legacy_defaults, dict) else {}
     display_name = profile_display_name(profile)
+    payment_raw = _text(legacy.get("payment_phrase"))
+    if not payment_raw or payment_raw.casefold() == "o pagamento deverá ser efetuado para o seguinte iban:":
+        payment_phrase = "O Pagamento deverá ser efetuado para o seguinte IBAN:"
+    else:
+        payment_phrase = payment_raw
+    closing_raw = _text(legacy.get("default_closing_phrase"))
+    if not closing_raw or closing_raw.rstrip(",.").casefold() in {"pede deferimento", "espera deferimento"}:
+        default_closing_phrase = "Espera deferimento"
+    else:
+        default_closing_phrase = closing_raw
+    sig_raw = _text(legacy.get("signature_label"))
+    if not sig_raw or sig_raw.rstrip(",.").casefold() == "o requerente":
+        signature_label = "O requerente"
+    else:
+        signature_label = sig_raw
     return {
         "applicant_name": display_name,
         "address": _text(profile.get("postal_address")),
         "default_origin": _text(profile.get("travel_origin_label") or legacy.get("default_origin") or "Marmelar"),
         "iban": _text(profile.get("iban")),
         "vat_irs_phrase": vat_irs_phrase(profile, legacy),
-        "payment_phrase": _text(legacy.get("payment_phrase") or "O pagamento deverá ser efetuado para o seguinte IBAN:"),
-        "default_closing_city": _text(legacy.get("default_closing_city") or profile.get("travel_origin_label") or "Beja"),
-        "default_closing_phrase": _text(legacy.get("default_closing_phrase") or "Pede deferimento,"),
-        "signature_label": _text(legacy.get("signature_label") or "O Requerente,"),
+        "payment_phrase": payment_phrase,
+        "default_closing_city": _text(legacy.get("default_closing_city")),
+        "default_closing_phrase": default_closing_phrase,
+        "signature_label": signature_label,
         "signature_name": display_name,
     }
 

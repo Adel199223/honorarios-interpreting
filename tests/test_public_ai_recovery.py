@@ -369,7 +369,7 @@ class AIServiceClauseTests(unittest.TestCase):
         output = self.root / 'fictional-fee-request.pdf'
         generate_pdf(rendered, output)
         text = ' '.join(' '.join(page.extract_text() for page in PdfReader(output).pages).split())
-        self.assertIn('no dia 24/09/2026, no Tribunal de Cidade Exemplo.', text)
+        self.assertIn('no dia 24/09/2026, no Tribunal de Cidade Exemplo, bem como o pagamento das despesas de transporte', text)
         self.assertNotIn('devendo comparecer', text)
         self.assertNotIn('10:30', text)
         self.assertNotIn('..', text)
@@ -379,7 +379,9 @@ class AIServiceClauseTests(unittest.TestCase):
         self.intake['service_place_phrase'] = authored
         merged = merge_ai_recovery_into_intake(self.intake, self.recovery('deverá comparecer amanhã.'))
         self.assertEqual(merged['service_place_phrase'], authored)
-        self.assertTrue(build_rendered_request(merged, self.profile).service_paragraph.endswith(authored + '.'))
+        paragraph = build_rendered_request(merged, self.profile).service_paragraph
+        self.assertIn(authored, paragraph)
+        self.assertTrue(paragraph.endswith('.'))
 
     def test_ai_phrase_cannot_substitute_for_missing_physical_venue(self):
         self.intake.update(service_place='', service_entity='', payment_entity='',
@@ -975,6 +977,118 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
             )
         self.assertEqual(len(call_widths), 1)
         self.assertEqual(len(small_res['attempts']), 1)
+
+    def test_same_model_uncorroborated_email_is_rejected_and_local_ocr_can_corroborate(self):
+        orig_client = ai.httpx.Client
+        email_addr = 'secao.teste@court.example'
+        payload = {
+            'raw_visible_text': f'Tribunal Judicial da Comarca de Teste\nProcesso 946/26.0TSTXX\nEmail: {email_addr}',
+            'case_numbers': ['946/26.0TSTXX'],
+            'source_scope': 'clear',
+            'fields': {
+                'raw_case_number': '946/26.0TSTXX',
+                'case_number': '946/26.0TSTXX',
+                'service_entity': 'Tribunal Judicial da Comarca de Teste',
+                'service_entity_type': 'court',
+                'court_email': email_addr,
+            },
+        }
+
+        def email_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
+                return ai.httpx.Response(200, json={
+                    'id': 'v1_email_check',
+                    'model': 'gemini-3.8-flash',
+                    'status': 'completed',
+                    'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': json.dumps(payload)}]}],
+                    'usage': {'total_input_tokens': 80, 'total_output_tokens': 20, 'total_tokens': 100},
+                })
+            return ai.httpx.Response(200, json={'answers': {}})
+
+        # When local Windows OCR does not independently see the email, reject same-model AI email.
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai, 'recognize_image_bytes_with_windows_ocr', return_value={'status': 'ok', 'text': 'Tribunal Judicial\nProcesso 946/26.0TSTXX'}), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(email_handler), **kw)):
+            rejected = ai.recover_source_with_ai(
+                filename='photo_email_uncorroborated.png',
+                content_type='image/png',
+                content=self.image_bytes,
+                source_kind='photo',
+                config_path=self.config,
+            )
+        self.assertNotIn('court_email', rejected['fields'])
+        self.assertTrue(rejected.get('uncorroborated_ai_email_detected'))
+        self.assertEqual(rejected.get('uncorroborated_email_candidates'), [email_addr])
+
+        # When local Windows OCR independently reads the email in source pixels, accept it with provenance.
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai, 'recognize_image_bytes_with_windows_ocr', return_value={'status': 'ok', 'text': f'Tribunal Judicial\n{email_addr}'}), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(email_handler), **kw)):
+            corroborated = ai.recover_source_with_ai(
+                filename='photo_email_corroborated.png',
+                content_type='image/png',
+                content=self.image_bytes,
+                source_kind='photo',
+                config_path=self.config,
+            )
+        self.assertEqual(corroborated['fields'].get('court_email'), email_addr)
+        self.assertEqual(corroborated.get('email_provenance'), 'independent_source_text')
+        self.assertFalse(corroborated.get('uncorroborated_ai_email_detected'))
+
+    def test_high_res_retry_respects_downscale_gate_bounds_and_never_downgrades(self):
+        orig_client = ai.httpx.Client
+        big_buf = BytesIO()
+        Image.new('RGB', (4800, 2400), 'white').save(big_buf, format='JPEG')
+        big_bytes = big_buf.getvalue()
+
+        call_widths: list[int] = []
+
+        def downgrade_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
+                img_item = next(x for x in body['input'] if x.get('type') == 'image')
+                with Image.open(BytesIO(ai.base64.b64decode(img_item['data']))) as sent_img:
+                    call_widths.append(sent_img.size[0])
+                if len(call_widths) == 1:
+                    payload = {
+                        'raw_visible_text': 'Tribunal Judicial da Comarca de Teste\ncomparecer em 2026-10-22',
+                        'case_numbers': [],
+                        'source_scope': 'clear',
+                        'fields': {
+                            'service_entity': 'Tribunal Judicial da Comarca de Teste',
+                            'service_entity_type': 'court',
+                            'service_date': '2026-10-22',
+                        },
+                    }
+                else:
+                    # Worse retry result (empty raw_visible_text) must not overwrite first extraction.
+                    payload = {
+                        'raw_visible_text': '',
+                        'case_numbers': [],
+                        'source_scope': 'clear',
+                        'fields': {},
+                    }
+                return ai.httpx.Response(200, json={
+                    'id': f'v1_hires_guard_{len(call_widths)}',
+                    'model': 'gemini-3.8-flash',
+                    'status': 'completed',
+                    'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': json.dumps(payload)}]}],
+                    'usage': {'total_input_tokens': 90, 'total_output_tokens': 20, 'total_tokens': 110},
+                })
+            return ai.httpx.Response(200, json={'answers': {}})
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(downgrade_handler), **kw)):
+            guarded = ai.recover_source_with_ai(
+                filename='very_large.jpg',
+                content_type='image/jpeg',
+                content=big_bytes,
+                source_kind='photo',
+                config_path=self.config,
+            )
+        self.assertEqual(call_widths, [ai._WIRE_IMAGE_MAX_EDGE, ai._WIRE_IMAGE_HIGH_RES_EDGE])
+        self.assertEqual(guarded['fields'].get('service_date'), '2026-10-22')
+        self.assertEqual(guarded['attempts'][-1]['reason'], 'high_res_retry_after_downscale')
 
 
 if __name__ == '__main__':

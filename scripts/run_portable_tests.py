@@ -21,7 +21,7 @@ PUBLIC_TEST_FILES = frozenset({
     'test_public_adapter.py', 'test_public_publication.py',
     'test_public_repo_gate.py', 'test_dev_environment.py',
     'test_installed_wheel.py', 'test_prepared_candidate.py',
-    'test_intake_rules.py', 'test_pdf_rules.py', 'test_email_rules.py',
+    'test_intake_rules.py', 'test_pdf_rules.py', 'test_canonical_template.py', 'test_email_rules.py',
     'test_portable_groups.py',
     'test_source_evidence.py', 'test_service_profile_selection.py', 'test_review_guidance.py',
     'test_source_decisions.py', 'test_public_ai_recovery.py',
@@ -34,6 +34,7 @@ PUBLIC_TEST_FILES = frozenset({
     'test_gmail_sent_sync.py', 'test_gmail_sent_sync_api.py', 'test_gmail_sent_sync_ui.py',
     'test_retained_draft_warnings.py',
     'test_ocr_and_bootstrap.py',
+    'test_gmail_draft_only_security.py',
     'test_integration_mount.py',
 })
 PUBLIC_EVALUATION_FILES = frozenset({'examples/source-quality-cases.json'})

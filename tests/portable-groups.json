@@ -3,6 +3,7 @@
     "test_portable_groups.py",
     "test_intake_rules.py",
     "test_pdf_rules.py",
+    "test_canonical_template.py",
     "test_email_rules.py",
     "test_source_evidence.py",
     "test_service_profile_selection.py",
@@ -12,7 +13,8 @@
     "test_email_routing.py",
     "test_email_routing_ui.py",
     "test_source_email_groups.py",
-    "test_ocr_and_bootstrap.py"
+    "test_ocr_and_bootstrap.py",
+    "test_gmail_draft_only_security.py"
   ],
   "intake": [
     "test_intake_rules.py",
@@ -49,6 +51,7 @@
   ],
   "pdf": [
     "test_pdf_rules.py",
+    "test_canonical_template.py",
     "test_claim_options.py"
   ],
   "email": [
@@ -61,7 +64,8 @@
     "test_early_duplicates.py",
     "test_gmail_sent_sync.py",
     "test_gmail_sent_sync_api.py",
-    "test_retained_draft_warnings.py"
+    "test_retained_draft_warnings.py",
+    "test_gmail_draft_only_security.py"
   ],
   "ui": [
     "test_workspace_draft.py",
@@ -86,6 +90,7 @@
     "test_public_adapter.py",
     "test_local_backup.py",
     "test_ocr_and_bootstrap.py",
+    "test_gmail_draft_only_security.py",
     "test_integration_mount.py"
   ],
   "full": [
@@ -102,6 +107,7 @@
     "test_prepared_candidate.py",
     "test_intake_rules.py",
     "test_pdf_rules.py",
+    "test_canonical_template.py",
     "test_email_rules.py",
     "test_portable_groups.py",
     "test_source_evidence.py",
@@ -134,6 +140,7 @@
     "test_confirmed_locations.py",
     "test_confirmed_location_integration.py",
     "test_ocr_and_bootstrap.py",
+    "test_gmail_draft_only_security.py",
     "test_integration_mount.py"
   ]
 }

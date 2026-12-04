@@ -165,9 +165,9 @@ class SyntheticUploadProfileTests(unittest.TestCase):
                 prepared = prepare_intakes([repeated['intake']], self.paths)
                 text = ' '.join(' '.join(page.extract_text() or '' for page in PdfReader(prepared['items'][0]['pdf']).pages).split())
                 self.assertIn('Posto Territorial de Serpa', text)
-                self.assertIn('37 km', text)
+                self.assertIn('37 Km', text)
                 self.assertNotIn('Example Police Station', text)
-                self.assertNotIn('12 km', text)
+                self.assertNotIn('12 Km', text)
 
     def test_pdf_keeps_selected_profile_routing_but_uses_its_printed_physical_host(self):
         defaults = json.loads(self.paths.service_profiles.read_text(encoding='utf-8'))['example_interpreting']['defaults']

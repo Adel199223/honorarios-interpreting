@@ -11,6 +11,7 @@ test_installed_wheel.py
 test_prepared_candidate.py
 test_intake_rules.py
 test_pdf_rules.py
+test_canonical_template.py
 test_email_rules.py
 test_portable_groups.py
 test_source_evidence.py
@@ -43,4 +44,5 @@ test_retained_draft_warnings.py
 test_confirmed_locations.py
 test_confirmed_location_integration.py
 test_ocr_and_bootstrap.py
+test_gmail_draft_only_security.py
 test_integration_mount.py

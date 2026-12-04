@@ -339,6 +339,7 @@ class GmailSentReader:
         self.client.close()
 
     def _get(self, url: str, *, params: dict | None = None, attachment: bool = False, allow_missing: bool = False) -> dict | None:
+        gmail_api.assert_allowed_gmail_api_request("GET", url)
         remaining = self.deadline - time.monotonic()
         if remaining <= 0 or self.requests >= MAX_HTTP_REQUESTS:
             raise Unconfirmed("Sync read budget reached")
