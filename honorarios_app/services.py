@@ -92,10 +92,11 @@ from scripts.source_parsing import explicit_service_places, ministerio_publico_v
 from scripts.source_classification import classify_source_work, detect_translation_source, format_translation_rejection, source_scope_fingerprint
 
 from .ai_pricing import estimate_usage_cost
-from .ai_recovery import (MAX_PDF_OCR_PAGES, ai_status_payload, recover_source_with_openai,
-                          resolve_ai_config, resolve_openai_config, safe_api_usage_metadata,
-                          safe_decisions_usage_metadata, save_ai_local_config,
-                          should_attempt_ai_recovery, test_ai_connection, text_is_weak_for_pdf_ocr)
+from .ai_recovery import (MAX_PDF_OCR_PAGES, ai_status_payload, pdf_text_layer_is_clean,
+                          recover_source_with_openai, resolve_ai_config, resolve_openai_config,
+                          safe_api_usage_metadata, safe_decisions_usage_metadata,
+                          save_ai_local_config, should_attempt_ai_recovery, test_ai_connection,
+                          text_is_weak_for_pdf_ocr)
 from .source_cases import (source_case_rows, valid_source_case, documentary_case_references,
                            documentary_case_role_error)
 from .source_history import (completed_fee_source_identity, source_history_exception_fingerprint,
@@ -819,8 +820,23 @@ def extract_candidate_fields(text: str, paths: AppPaths, *, source_kind: str = "
         fields["service_date_source"] = "document_text"
 
     source_emails = {email.lower() for email in EMAIL_RE.findall(source_text)}
+    matched_court_record: dict[str, Any] | None = None
     if len(source_emails) == 1:
-        fields["recipient_email"] = next(iter(source_emails))
+        single_email = next(iter(source_emails))
+        fields["recipient_email"] = single_email
+        if resolve_json_path(paths.court_emails).exists():
+            try:
+                court_records = read_json_list(paths.court_emails)
+                email_matches = [
+                    record for record in court_records
+                    if isinstance(record, dict)
+                    and str(record.get("email") or "").strip().lower() == single_email
+                    and str(record.get("name") or "").strip()
+                ]
+                if len(email_matches) == 1:
+                    matched_court_record = email_matches[0]
+            except (IntakeError, OSError, ValueError):
+                matched_court_record = None
 
     place_fields, _warning = _source_place_fields(source_text, paths)
     explicit_places = explicit_service_places(source_text)
@@ -860,6 +876,64 @@ def extract_candidate_fields(text: str, paths: AppPaths, *, source_kind: str = "
                             service_place_phrase=build_service_place_clause({'service_place': mp_place}, mp_place))
         place_fields.pop('transport_destination', None)
         place_fields.pop('km_one_way', None)
+    if matched_court_record:
+        payer_name = str(matched_court_record["name"]).strip()
+        payer_type = classify_entity_type(payer_name)
+        folded_source = fold_match_text(source_text)
+        aliases = [
+            fold_match_text(str(alias or ""))
+            for alias in (matched_court_record.get("payment_entity_aliases") or [])
+            if str(alias or "").strip()
+        ]
+        city_hint = fold_match_text(str(matched_court_record.get("city") or matched_court_record.get("locality") or ""))
+        if not city_hint:
+            tail_city = re.search(r"\bde\s+([a-z0-9][a-z0-9 -]{2,})$", fold_match_text(payer_name))
+            city_hint = tail_city.group(1).strip() if tail_city else ""
+        city_words = [tok for tok in city_hint.split() if len(tok) >= 3 and tok not in {"sul", "norte"}]
+        source_has_judicial_kw = bool(
+            re.search(r"\b(?:tribunal|juizo|comarca|ministerio publico|procuradoria|diap)\b", folded_source)
+        )
+        source_corroborates_court = bool(
+            fold_match_text(payer_name) in folded_source
+            or any(alias and alias in folded_source for alias in aliases)
+            or (
+                source_has_judicial_kw
+                and city_hint
+                and (
+                    re.search(r"(?<!\w)" + re.escape(city_hint) + r"(?!\w)", folded_source)
+                    or (len(city_words) > 1 and any(re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", folded_source) for w in city_words))
+                )
+            )
+        )
+        noncourt_place_found = str(place_fields.get("service_entity_type") or "").strip().casefold() in {"gnr", "psp", "police", "other"}
+        if payer_type in {"court", "ministerio_publico"} and source_corroborates_court and not noncourt_place_found:
+            fields["payment_entity"] = payer_name
+            fields["addressee"] = _default_addressee(payer_name)
+            fields["court_email"] = fields["recipient_email"]
+            if str(matched_court_record.get("key") or "").strip():
+                fields["court_email_key"] = str(matched_court_record["key"]).strip()
+            bare_city_only = bool(
+                place_fields.get("service_place")
+                and fold_match_text(str(place_fields.get("service_place") or "")) == fold_match_text(str(place_fields.get("transport_destination") or ""))
+            )
+            if (source_kind != "photo" and not explicit_places and not mp_place
+                    and (not place_fields.get("service_place") or bare_city_only)
+                    and not place_fields.get("source_station_place")):
+                court_dest_fields, _court_warn = _source_place_fields(payer_name, paths)
+                place_fields.update(
+                    service_place=payer_name,
+                    service_entity=payer_name,
+                    service_entity_type=payer_type,
+                    source_directory_court_venue=True,
+                    service_place_phrase=build_service_place_clause(
+                        {"service_place": payer_name, "source_text": source_text}, payer_name),
+                )
+                if court_dest_fields.get("transport_destination"):
+                    place_fields["transport_destination"] = court_dest_fields["transport_destination"]
+                else:
+                    place_fields.setdefault("transport_destination", payer_name)
+                if court_dest_fields.get("km_one_way") not in (None, ""):
+                    place_fields["km_one_way"] = court_dest_fields["km_one_way"]
     if explicit_places or place_fields.get('source_station_place') or mp_place:
         host = str(place_fields.get('service_place') or '').strip()
         if host:
@@ -1620,6 +1694,10 @@ def merge_ai_recovery_into_intake(intake: dict[str, Any], ai_recovery: dict[str,
     # clause. Keep that evidence under ai_recovery; render a location from the
     # resolved venue unless an existing profile/manual clause was supplied.
     for key, value in fill_if_missing.items():
+        if key == 'service_place' and intake.get('source_kind') == 'photo':
+            # On photos, ungrounded AI city/locality strings must not pre-fill
+            # service_place before verified GPS venue or GNR capture-city defaults run.
+            continue
         if key == 'service_place' and key in (intake.get('review_cleared_fields') or []):
             continue
         existing_value = str(intake.get(key) or "").strip()
@@ -1730,7 +1808,7 @@ def render_pdf_pages_for_source(pdf_path: Path, *, max_pages: int = MAX_PDF_OCR_
     prefix = pdf_path.parent / f"{pdf_path.stem}_page"
     try:
         result = subprocess.run(
-            [pdftoppm, "-png", "-f", "1", "-l", str(max_pages), str(pdf_path), str(prefix)],
+            [pdftoppm, "-png", "-r", "200", "-f", "1", "-l", str(max_pages), str(pdf_path), str(prefix)],
             check=False,
             capture_output=True,
             text=True,
@@ -1963,6 +2041,15 @@ def build_partial_intake_from_profile(
         intake["source_text"] = extracted_text.strip()
 
     fields = extract_candidate_fields(extracted_text, paths, source_kind=source_kind)
+    source_directory_venue = fields.pop("source_directory_court_venue", False)
+    if explicit_profile and source_directory_venue:
+        if str(intake.get("payment_entity") or "").strip():
+            for key in ("payment_entity", "addressee", "court_email", "court_email_key"):
+                fields.pop(key, None)
+        if str(intake.get("service_place") or "").strip():
+            for key in ("service_place", "service_entity", "service_entity_type", "service_place_phrase",
+                        "transport_destination", "km_one_way"):
+                fields.pop(key, None)
     if explicit_profile and fields.get('source_mp_place'):
         # A selected profile's real venue and entity remain authoritative even
         # when independent text resolves the MP reference before AI merging.
@@ -2141,10 +2228,18 @@ def recover_source_upload(
     rendered_page_paths: list[Path] = []
     unread_pdf_pages = metadata.get("pdf_pages_without_useful_text") or []
     pdf_image_review_enabled = False
+    clean_pdf_decisions_only = False
     if source_kind == "notification_pdf":
         config = resolve_ai_config(paths.ai_config)
         pdf_image_review_enabled = bool(config.configured and config.package_available and should_attempt_ai_recovery(
             source_kind, ai_recovery_mode, extracted_text, unread_pdf_pages=bool(unread_pdf_pages)))
+        clean_pdf_decisions_only = bool(
+            (ai_recovery_mode or "auto").strip().lower() == "auto"
+            and pdf_image_review_enabled
+            and config.provider == "gemini"
+            and config.decisions_enabled
+            and pdf_text_layer_is_clean(extracted_text, unread_pdf_pages=bool(unread_pdf_pages))
+        )
     rendered_ocr_needed = bool(unread_pdf_pages) or (
         pdf_image_review_enabled and len(extracted_text.strip()) < 80
     )
@@ -2153,6 +2248,7 @@ def recover_source_upload(
         and len(extracted_text.strip()) >= 80
         and pdf_image_review_enabled
         and text_is_weak_for_pdf_ocr(extracted_text)
+        and not clean_pdf_decisions_only
         and metadata["pdf_page_count"] <= MAX_PDF_OCR_PAGES
     )
     if source_kind == "notification_pdf" and (rendered_ocr_needed or weak_short_pdf):
@@ -7139,6 +7235,60 @@ def build_profile_intake(payload: dict[str, Any], paths: AppPaths) -> dict[str, 
     return effective
 
 
+def related_case_records_for_intake(intake: dict[str, Any], paths: AppPaths, *, limit: int = 10) -> list[dict[str, Any]]:
+    """Return read-only, non-blocking related Honorários records matching normalized case_number."""
+    raw_case = str(intake.get("case_number") or "").strip()
+    target_norm = normalize_case_number(raw_case) if raw_case else ""
+    if not target_norm:
+        return []
+    related: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+
+    def _collect(records: Any, ledger_name: str) -> None:
+        if not isinstance(records, list):
+            return
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            rec_case = str(rec.get("case_number") or "").strip()
+            rec_norm = normalize_case_number(rec_case) if rec_case else ""
+            if rec_norm != target_norm:
+                continue
+            svc_date = str(rec.get("service_date") or "").strip()
+            status = str(rec.get("status") or rec.get("draft_lifecycle_status") or ledger_name).strip()
+            has_draft_id = bool(str(rec.get("draft_id") or "").strip())
+            key = (rec_norm, svc_date, status, ledger_name)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            related.append({
+                "case_number": rec_case or target_norm,
+                "service_date": svc_date,
+                "status": status,
+                "ledger": ledger_name,
+                "has_draft_id": has_draft_id,
+                "payment_entity": str(rec.get("payment_entity") or "").strip(),
+            })
+            if len(related) >= limit:
+                return
+
+    try:
+        if resolve_json_path(paths.duplicate_index).exists():
+            _collect(read_json_list(paths.duplicate_index), "duplicate_index")
+    except (IntakeError, OSError, ValueError):
+        pass
+    if len(related) < limit:
+        try:
+            if paths.draft_log.exists():
+                _collect(load_draft_log(paths.draft_log), "gmail_draft_log")
+        except (IntakeError, OSError, ValueError):
+            pass
+    return related
+
+
+_HISTORY_RESOLVED_STATUSES = {"ready", "duplicate", "active_draft", "excluded", "confirmed_separate_service"}
+
+
 def review_intake(intake: dict[str, Any], paths: AppPaths) -> dict[str, Any]:
     role_error = documentary_case_role_error(intake)
     if role_error:
@@ -7146,22 +7296,37 @@ def review_intake(intake: dict[str, Any], paths: AppPaths) -> dict[str, Any]:
                                       if question['field'] == 'case_number'])
         return {'status': 'needs_info', 'message': role_error, 'questions': questions,
                 'question_text': format_numbered_questions(questions),
+                'related_case_records': [],
                 'next_safe_action': review_next_safe_action('needs_info', questions=questions), 'send_allowed': False}
     if not detect_translation_source(intake):
         try:
             source_check = source_history_blocker(intake, paths)
         except (RequestExclusionError, IntakeError, OSError, json.JSONDecodeError) as exc:
             return {'status': 'error', 'message': str(exc), 'questions': [],
+                    'related_case_records': [],
                     'next_safe_action': review_next_safe_action('error'), 'send_allowed': False}
         if source_check and source_check['status'] != 'confirmed_separate_service':
+            source_check.setdefault(
+                'related_case_records',
+                related_case_records_for_intake(intake, paths) if source_check.get('status') in _HISTORY_RESOLVED_STATUSES else [],
+            )
             return source_check
         result = _review_intake_standard(intake, paths)
         if source_check:
             result.update(source_history_identity=source_check['source_history_identity'],
                           source_history_match=source_check.get('source_history_match', {}),
                           source_history_separate_service_confirmed=True)
+        result.setdefault(
+            'related_case_records',
+            related_case_records_for_intake(intake, paths) if result.get('status') in _HISTORY_RESOLVED_STATUSES else [],
+        )
         return result
-    return _review_intake_standard(intake, paths)
+    result = _review_intake_standard(intake, paths)
+    result.setdefault(
+        'related_case_records',
+        related_case_records_for_intake(intake, paths) if result.get('status') in _HISTORY_RESOLVED_STATUSES else [],
+    )
+    return result
 
 
 def _review_intake_standard(intake: dict[str, Any], paths: AppPaths) -> dict[str, Any]:

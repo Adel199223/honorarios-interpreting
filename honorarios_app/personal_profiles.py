@@ -365,7 +365,7 @@ def lookup_profile_distance(profile: dict[str, Any], destination: str) -> tuple[
             matches.append((label_fold, label_text, km))
     # Exact destinations precede longer institution descriptions. Substring
     # aliases cannot choose the first of overlapping or conflicting cities.
-    if not matches and re.match(r'^(?:tribunal|juizo|posto|esquadra|gnr|psp|hospital|gabinete|instituto|ministerio publico|procuradoria|servicos do ministerio publico|palacio da justica)\b', query_fold):
+    if not matches and re.match(r'^(?:tribunal|juizo|posto|esquadra|gnr|psp|hospital|gabinete|instituto|ministerio publico|procuradoria|servicos(?: do ministerio publico)?|palacio da justica|diap|comarca|edificio|delegacao|nucleo|destacamento|policia|diretoria)\b', query_fold):
         # A confirmed venue may append a unit after the building/city. Only
         # the venue head can supply its destination; a city in the appended
         # description cannot. Keep all known-city mentions for ambiguity checks.
@@ -377,8 +377,13 @@ def lookup_profile_distance(profile: dict[str, Any], destination: str) -> tuple[
             # cities below still participate in the ambiguity check.
             venue_label = re.sub(r'(?:\s+[—–-]\s*|\s*[—–-]\s+)(?=(?:\d+[ªº]?\s+)?sec(?:cao)?\.?\s+(?:de\s+)?inqueritos\b)',
                                  ' ', venue_label)
-        if re.match(r'^(?:tribunal|juizo|ministerio publico|procuradoria|servicos do ministerio publico)\b', query_fold):
-            venue_label = re.sub(r'(?:\s+[—–-]\s*|\s*[—–-]\s+)(?=palacio\s+da\s+justica\b)', ' ', venue_label)
+        if re.match(r'^(?:ministerio publico|tribunal|juizo|procuradoria|diap|servicos)\b', query_fold):
+            venue_label = re.sub(
+                r'^(?:ministerio publico|tribunal judicial da comarca)\s+[—–-]\s+(?=(?:procuradoria|diap|juizo|servicos)\b)',
+                '',
+                venue_label,
+            )
+            venue_label = re.sub(r'(?:\s+[—–-]\s*|\s*[—–-]\s+)(?=(?:palacio\s+da\s+justica|comarca|diap|nucleo)\b)', ' ', venue_label)
         venue_head = re.split(r'\s+[—–-]\s+|\s+\(', venue_label, maxsplit=1)[0].strip()
         for label, km in distances.items():
             label_text = _text(label)
@@ -389,7 +394,16 @@ def lookup_profile_distance(profile: dict[str, Any], destination: str) -> tuple[
             match[0] != other[0] and re.search(r'(?<!\w)' + re.escape(match[0]) + r'(?!\w)', other[0])
             for other in matches
         )]
-        if len(matches) != 1 or not re.search(r'(?<!\w)' + re.escape(matches[0][0]) + r'\s*[.,;]*$', venue_head):
+        tail_city_match = (
+            len(matches) == 1 and bool(
+                re.search(r'(?<!\w)' + re.escape(matches[0][0]) + r'\s*[.,;]*$', venue_head)
+                or (
+                    re.match(r'^(?:policia|diretoria|tribunal|juizo|ministerio publico|procuradoria|diap)\b', query_fold)
+                    and re.fullmatch(r'[^()]+\(\s*' + re.escape(matches[0][0]) + r'\s*\)', venue_label)
+                )
+            )
+        )
+        if len(matches) != 1 or not tail_city_match:
             return None, ''
     if len(matches) == 1:
         try:

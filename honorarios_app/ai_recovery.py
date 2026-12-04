@@ -674,6 +674,20 @@ def test_ai_connection(config_path: Path = DEFAULT_AI_CONFIG) -> dict[str, Any]:
         }
 
 
+def pdf_text_layer_is_clean(text: str, *, unread_pdf_pages: bool = False) -> bool:
+    """Return True when an extracted digital PDF text layer is readable without vision re-OCR."""
+    if unread_pdf_pages:
+        return False
+    cleaned = (text or "").strip()
+    if len(cleaned) < 120:
+        return False
+    if "(cid:" in cleaned.lower():
+        return False
+    if cleaned.count("\ufffd") >= max(2, len(cleaned) // 50):
+        return False
+    return sum(1 for ch in cleaned if ch.isalpha()) >= 60
+
+
 def digital_pdf_locally_corroborated(
     text: str,
     *,
@@ -1406,7 +1420,61 @@ GEMINI_DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
             "Clearly legible: case reference, date, and authority text are crisp and complete.",
         ],
     },
+    "is_translation_payment_order": {
+        "type": "noul",
+        "instructions": "Is this document primarily a written-translation payment notice/order (or fee note settlement for translated words/pages) rather than an in-person interpreting summons or attendance certificate?",
+        "criteria": {
+            "true_description": "Pays or processes fees for a written document translation (for example, word count x rate) with no separate in-person interpreting appearance.",
+            "false_description": "An in-person interpreting summons, attendance certificate, or non-payment-order document.",
+        },
+    },
+    "date_evidence_status": {
+        "type": "choice",
+        "instructions": "Classify how dates appear in the primary Portuguese document.",
+        "criteria": {
+            "completed_service_date": "States a past or completed interpreting service/attendance date.",
+            "future_scheduled_appointment": "Schedules a future hearing, interview, or appearance date rather than a completed past attendance.",
+            "document_issue_date_only": "Contains only the document emission, signature, certification, or photo capture date with no service date.",
+            "multiple_dates_ambiguous": "Lists several competing service or attendance dates without one clear primary interpreting date.",
+            "no_date_visible": "No usable service or appointment date is legible.",
+        },
+    },
 }
+
+
+_TRANSIENT_HTTP_RETRY_DELAYS: tuple[float, ...] = (0.25, 0.75)
+
+
+def _is_transient_retryable_error(exc: Exception) -> bool:
+    if _is_fatal_ai_stop_error(exc) or _is_gemini_recitation_error(exc):
+        return False
+    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code in {429, 502, 503, 504}
+    return False
+
+
+def _post_with_transient_retry(
+    client: Any,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any],
+    retry_delays: tuple[float, ...] | None = None,
+) -> Any:
+    delays = _TRANSIENT_HTTP_RETRY_DELAYS if retry_delays is None else retry_delays
+    for attempt_idx in range(len(delays) + 1):
+        try:
+            response = client.post(url, headers=headers, json=json_body)
+            response.raise_for_status()
+            return response
+        except Exception as exc:  # noqa: BLE001
+            if attempt_idx >= len(delays) or not _is_transient_retryable_error(exc):
+                raise
+            delay = delays[attempt_idx]
+            if delay > 0:
+                time.sleep(delay)
 
 
 def _bounded_float(value: Any, *, low: float = 0.0, high: float = 1.0) -> float | None:
@@ -1550,6 +1618,77 @@ def _corroborate_with_decisions(normalized: dict[str, Any], decisions: dict[str,
         })
         warnings.append(detail)
 
+    entity_answer = answers.get("service_entity_type")
+    if isinstance(entity_answer, dict) and (entity_answer.get("confidence") or 0) >= 0.80:
+        decided_entity = str(entity_answer.get("choice") or "").strip().lower()
+        if decided_entity in {"court", "ministerio_publico", "gnr", "psp", "police"}:
+            fields = normalized.setdefault("fields", {})
+            if isinstance(fields, dict):
+                current_entity = str(fields.get("service_entity_type") or "").strip().lower()
+                if not current_entity or current_entity == "other":
+                    fields["service_entity_type"] = decided_entity
+                elif current_entity != decided_entity:
+                    detail = (
+                        f"Decisions API calibrated service entity type as '{decided_entity}' "
+                        f"(conf={entity_answer['confidence']:.2f}) versus extracted '{current_entity}'. Verify the hosting authority."
+                    )
+                    flags.append({
+                        "code": "decisions_entity_type_mismatch",
+                        "title": "Agency classification differs",
+                        "detail": detail,
+                        "probability": entity_answer["confidence"],
+                        "confidence": entity_answer["confidence"],
+                    })
+                    warnings.append(detail)
+
+    multi_cases = answers.get("has_multiple_distinct_cases")
+    if isinstance(multi_cases, dict) and (multi_cases.get("noul") or 0) >= 0.80 and (multi_cases.get("confidence") or 0) >= 0.80:
+        extracted_cases = normalized.get("case_numbers") if isinstance(normalized.get("case_numbers"), list) else []
+        if len(extracted_cases) <= 1:
+            detail = (
+                f"Decisions API calibrated multiple distinct legal cases "
+                f"(p={multi_cases['noul']:.2f}, conf={multi_cases['confidence']:.2f}), though extraction found at most one. Check for an additional NUIPC."
+            )
+            flags.append({
+                "code": "possible_missed_additional_case",
+                "title": "Possible second case reference",
+                "detail": detail,
+                "probability": multi_cases["noul"],
+                "confidence": multi_cases["confidence"],
+            })
+            warnings.append(detail)
+
+    translation_order = answers.get("is_translation_payment_order")
+    if isinstance(translation_order, dict) and (translation_order.get("noul") or 0) >= 0.80 and (translation_order.get("confidence") or 0) >= 0.80:
+        detail = (
+            f"Decisions API calibrated a likely written-translation payment notice "
+            f"(p={translation_order['noul']:.2f}, conf={translation_order['confidence']:.2f}). Confirm before preparing an interpreting claim."
+        )
+        flags.append({
+            "code": "possible_translation_payment_order",
+            "title": "Possible written-translation payment notice",
+            "detail": detail,
+            "probability": translation_order["noul"],
+            "confidence": translation_order["confidence"],
+        })
+        warnings.append(detail)
+
+    date_status = answers.get("date_evidence_status")
+    if isinstance(date_status, dict) and (date_status.get("confidence") or 0) >= 0.80:
+        d_choice = str(date_status.get("choice") or "").strip()
+        if d_choice == "document_issue_date_only":
+            detail = f"Decisions API observed only document/capture issue dates (conf={date_status['confidence']:.2f}); confirm actual service date."
+            flags.append({"code": "date_issue_only", "title": "Document issue date only", "detail": detail, "probability": date_status["confidence"], "confidence": date_status["confidence"]})
+            warnings.append(detail)
+        elif d_choice == "future_scheduled_appointment":
+            detail = f"Decisions API flagged a future scheduled appointment/hearing (conf={date_status['confidence']:.2f}); confirm completed attendance before filing."
+            flags.append({"code": "date_future_appointment", "title": "Future appointment date detected", "detail": detail, "probability": date_status["confidence"], "confidence": date_status["confidence"]})
+            warnings.append(detail)
+        elif d_choice == "multiple_dates_ambiguous":
+            detail = f"Decisions API flagged multiple competing dates (conf={date_status['confidence']:.2f}); confirm the exact service date."
+            flags.append({"code": "date_multiple_ambiguous", "title": "Multiple ambiguous dates detected", "detail": detail, "probability": date_status["confidence"], "confidence": date_status["confidence"]})
+            warnings.append(detail)
+
     decisions["flags"] = flags
     decisions["warnings"] = warnings
     existing = normalized.setdefault("warnings", [])
@@ -1569,36 +1708,45 @@ def evaluate_source_decisions(
     deterministic_text: str = "",
     source_metadata: dict[str, Any] | None = None,
     rendered_page_images: list[str] | None = None,
+    text_only: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     started_at = datetime.now(timezone.utc).isoformat()
     started_clock = time.perf_counter()
     attempted = False
     usage_raw: Any = None
     try:
-        source_items = _gemini_content_items_for_source(
-            content,
-            source_kind,
-            filename,
-            content_type,
-            rendered_page_images,
-            media_resolution=config.media_resolution,
-        )
-        request_body = {
-            "model": config.decisions_model,
-            "input": [
+        if text_only:
+            full_text_input = _source_context(deterministic_text, source_metadata)
+            cleaned_text = (deterministic_text or "").strip()
+            if cleaned_text and cleaned_text not in full_text_input:
+                full_text_input = f"{full_text_input}\n\nDocument extracted text:\n{cleaned_text}"
+            input_items: list[dict[str, Any]] = [{"type": "text", "text": full_text_input}]
+        else:
+            source_items = _gemini_content_items_for_source(
+                content,
+                source_kind,
+                filename,
+                content_type,
+                rendered_page_images,
+                media_resolution=config.media_resolution,
+            )
+            input_items = [
                 {"type": "text", "text": _source_context(deterministic_text, source_metadata)},
                 *source_items,
-            ],
+            ]
+        request_body = {
+            "model": config.decisions_model,
+            "input": input_items,
             "questions": GEMINI_DECISION_QUESTIONS,
         }
         with httpx.Client(timeout=config.decisions_timeout_seconds) as client:
             attempted = True
-            response = client.post(
+            response = _post_with_transient_retry(
+                client,
                 GEMINI_DECISIONS_URL,
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=request_body,
+                json_body=request_body,
             )
-            response.raise_for_status()
             data = response.json()
         if not isinstance(data, dict):
             raise ValueError("Decisions API response was not a JSON object.")
@@ -1831,6 +1979,7 @@ def _recover_with_gemini_interactions(
     deterministic_text: str,
     source_metadata: dict[str, Any] | None,
     rendered_page_images: list[str] | None,
+    mode: str = "auto",
 ) -> dict[str, Any]:
     api_key = resolve_gemini_api_key(config_path)
     if not api_key:
@@ -1849,6 +1998,73 @@ def _recover_with_gemini_interactions(
             "translation_indicators": [],
             "warnings": [],
         }
+
+    normalized_mode = (mode or "auto").strip().lower()
+    unread_pdf = bool((source_metadata or {}).get("pdf_pages_without_useful_text"))
+    if (
+        source_kind == "notification_pdf"
+        and normalized_mode == "auto"
+        and not rendered_page_images
+        and config.decisions_enabled
+        and pdf_text_layer_is_clean(deterministic_text, unread_pdf_pages=unread_pdf)
+    ):
+        decisions_fast, d_usage_fast = evaluate_source_decisions(
+            api_key=api_key,
+            config=config,
+            filename=filename,
+            content_type=content_type,
+            content=content,
+            source_kind=source_kind,
+            deterministic_text=deterministic_text,
+            source_metadata=source_metadata,
+            rendered_page_images=None,
+            text_only=True,
+        )
+        if decisions_fast.get("status") == "ok":
+            fast_norm = _normalize_ai_payload(
+                {
+                    "raw_visible_text": deterministic_text,
+                    "case_numbers": [],
+                    "source_scope": "clear",
+                    "incidental_background_text": "",
+                    "fields": {},
+                    "translation_indicators": [],
+                    "warnings": [],
+                },
+                deterministic_text=deterministic_text,
+                require_independent_email_corroboration=True,
+            )
+            _corroborate_with_decisions(fast_norm, decisions_fast)
+            return {
+                "status": "ok",
+                "attempted": True,
+                "configured": True,
+                "fallback_used": False,
+                "reason": "Clean digital PDF triaged via text-only Gemini Decisions API without vision re-OCR.",
+                "provider": "gemini",
+                "model": config.decisions_model,
+                "thinking_level": "",
+                "schema_name": "gemini_decisions_text_triage",
+                "prompt_version": AI_RECOVERY_PROMPT_VERSION,
+                "attempts": [{
+                    "provider": "gemini",
+                    "model": config.decisions_model,
+                    "thinking_level": "",
+                    "status": "ok",
+                    "reason": "clean_digital_pdf_text_decisions_fast_path",
+                    "elapsed_ms": d_usage_fast.get("elapsed_ms", 0),
+                }],
+                "api_usage": {},
+                "decisions": decisions_fast,
+                **({"decisions_usage": d_usage_fast} if d_usage_fast else {}),
+                "estimated_cost": estimate_usage_cost(
+                    provider="gemini",
+                    model=config.decisions_model,
+                    usage={},
+                    decisions_usage=d_usage_fast or None,
+                ),
+                **fast_norm,
+            }
 
     prompt = _prompt_for_source(source_kind, deterministic_text, source_metadata)
     context_text = _source_context(deterministic_text, source_metadata)
@@ -1960,6 +2176,56 @@ def _recover_with_gemini_interactions(
             # Recitation stops cloud resubmission immediately (never retry another cloud model).
             break
 
+    if (
+        (normalized is None or not normalized.get("raw_visible_text"))
+        and not fatal_stop
+        and not recitation_blocked
+        and last_exc is not None
+        and _is_transient_retryable_error(last_exc)
+    ):
+        for delay in _TRANSIENT_HTTP_RETRY_DELAYS:
+            if delay > 0:
+                time.sleep(delay)
+            norm_r, usage_r, exc_r, rec_r, fatal_r = _single_gemini_interaction_attempt(
+                api_key=api_key,
+                model=config.model,
+                thinking_level=config.thinking_level,
+                timeout_seconds=config.timeout_seconds,
+                prompt=prompt,
+                context_text=context_text,
+                source_items=source_items,
+                deterministic_text=deterministic_text,
+                independent_email_corroboration_fn=_corroborate_email,
+            )
+            usage_metadata = _merge_api_usage_metadata(usage_metadata, usage_r)
+            active_model = config.model
+            active_thinking = config.thinking_level
+            if exc_r is None and norm_r is not None and norm_r.get("raw_visible_text"):
+                attempts.append({
+                    "provider": "gemini",
+                    "model": config.model,
+                    "thinking_level": config.thinking_level,
+                    "status": "ok",
+                    "reason": "transient_http_retry_recovered",
+                    "elapsed_ms": usage_r.get("elapsed_ms", 0),
+                })
+                normalized = norm_r
+                last_exc = None
+                break
+            last_exc = exc_r or ValueError("Gemini recovery returned no raw visible text.")
+            recitation_blocked = rec_r
+            fatal_stop = fatal_r
+            attempts.append({
+                "provider": "gemini",
+                "model": config.model,
+                "thinking_level": config.thinking_level,
+                "status": "blocked_recitation" if rec_r else ("fatal_stop" if fatal_r else "failed"),
+                "reason": "provider_recitation_blocked" if rec_r else (type(exc_r).__name__ if exc_r else "no_raw_visible_text"),
+                "elapsed_ms": usage_r.get("elapsed_ms", 0),
+            })
+            if fatal_r or rec_r or (exc_r is not None and not _is_transient_retryable_error(exc_r)):
+                break
+
     if (normalized is None or not normalized.get("raw_visible_text")) and not fatal_stop and config.local_ocr_fallback_enabled:
         trigger = "recitation filter" if recitation_blocked else "cloud fallback"
         local_result = _recover_with_windows_local_ocr(
@@ -1972,6 +2238,30 @@ def _recover_with_gemini_interactions(
         if local_result is not None:
             if usage_metadata:
                 local_result["api_usage"] = usage_metadata
+            if config.decisions_enabled and api_key and not recitation_blocked:
+                local_decisions, local_d_usage = evaluate_source_decisions(
+                    api_key=api_key,
+                    config=config,
+                    filename=filename,
+                    content_type=content_type,
+                    content=content,
+                    source_kind=source_kind,
+                    deterministic_text=str(local_result.get("raw_visible_text") or deterministic_text),
+                    source_metadata=source_metadata,
+                    rendered_page_images=None,
+                    text_only=True,
+                )
+                local_result["decisions"] = local_decisions
+                if local_d_usage:
+                    local_result["decisions_usage"] = local_d_usage
+                    local_result["estimated_cost"] = estimate_usage_cost(
+                        provider="windows_ocr",
+                        model="Windows.Media.Ocr",
+                        usage=None,
+                        decisions_usage=local_d_usage,
+                    )
+                if local_decisions.get("status") == "ok":
+                    _corroborate_with_decisions(local_result, local_decisions)
             return local_result
 
     if last_exc is not None and (normalized is None or not normalized.get("raw_visible_text")):
@@ -2364,6 +2654,7 @@ def recover_source_with_ai(
             deterministic_text=deterministic_text,
             source_metadata=source_metadata,
             rendered_page_images=rendered_page_images,
+            mode=mode,
         )
     return _recover_with_openai(
         filename=filename,

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+while read local_ref local_sha remote_ref remote_sha; do
+  python scripts/public_repo_gate.py --check-ref "$local_ref"
+  python scripts/public_repo_gate.py --check-ref "$remote_ref"
+done
+
+python scripts/public_repo_gate.py --outgoing

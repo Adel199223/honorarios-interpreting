@@ -1091,5 +1091,295 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
         self.assertEqual(guarded['attempts'][-1]['reason'], 'high_res_retry_after_downscale')
 
 
+class Phase2ChallengeSuiteTests(unittest.TestCase):
+    """12-case synthetic semantic challenge suite for Decisions API and intake fixes."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='honorarios-challenge-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        create_synthetic_runtime(self.root)
+        self.paths = AppPaths(**runtime_path_overrides(self.root))
+        self.fake_gemini_key = 'AIzaFictionalTestKey000000000000000000'
+        self.env = patch.dict(ai.os.environ, {}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_01_pure_translation_payment_order_with_compound_title(self):
+        from scripts.source_classification import classify_source_work
+
+        text = (
+            'Tribunal Judicial da Comarca de Teste\n'
+            'Processo 501/26.0TSTXX\n'
+            'Notificação de pagamento de tradução na qualidade de tradutor/intérprete:\n'
+            '2058 palavras x 0,031 € pela tradução escrita do documento.'
+        )
+        self.assertEqual(classify_source_work({'source_text': text}), 'translation')
+
+    def test_02_mixed_interpreting_and_translation_preserved(self):
+        from scripts.source_classification import classify_source_work
+
+        mixed_explicit = (
+            'Fica nomeado intérprete para comparecer na audiência em 15/01/2026.\n\n'
+            'Proceda também à tradução escrita; 120 palavras.'
+        )
+        mixed_ambiguous = 'Tradutor e interprete: traducao escrita da acusacao em 15/01/2026.'
+        self.assertEqual(classify_source_work({'source_text': mixed_explicit}), 'mixed_interpreting')
+        self.assertEqual(classify_source_work({'source_text': mixed_ambiguous}), 'ambiguous_mixed')
+
+    def test_03_already_issued_fee_note_notice_flagged(self):
+        from honorarios_app.source_evidence import build_source_attention
+
+        attention = build_source_attention(
+            candidate={'source_text': 'Informo que foi emitida a nota de honorários relativa às despesas.'},
+            ai_recovery={'status': 'skipped'},
+            review={'status': 'needs_info'},
+            profile_decision={'mode': 'auto_applied'},
+            profile_proposal={'status': 'not_needed'},
+            field_evidence=[],
+            warnings=[],
+        )
+        codes = {flag['code'] for flag in attention['flags']}
+        self.assertIn('already_issued_fee_note', codes)
+
+    def test_04_legal_boilerplate_not_extracted_as_service_place(self):
+        from scripts.source_parsing import explicit_service_places
+
+        boilerplate = (
+            'Diligência realizada nos cinco dias imediatos à notificação.\n'
+            'Remuneração efetuada nos termos da tabela IV àquele anexa.\n'
+            'O serviço decorreu nos autos acima referenciados.\n'
+            'Compareceu no interrogatório de fls 12.'
+        )
+        self.assertEqual(explicit_service_places(boilerplate), ())
+
+    def test_05_wrapped_appointment_date_and_entrevista_parsed(self):
+        from scripts.source_parsing import service_date_evidence
+
+        wrapped = (
+            'Ministério Público - Processo 502/26.0TSTXX\n'
+            'Fica notificado na qualidade de intérprete para comparecer no\n'
+            'próximo dia\n15-03-\n2026 pelas 10h00.'
+        )
+        entrevista = (
+            'Notifica-se o intérprete para realizar a entrevista em 18-04-\n2026 neste serviço.'
+        )
+        self.assertEqual(service_date_evidence(wrapped, source_kind='notification_pdf').value, '2026-03-15')
+        self.assertEqual(service_date_evidence(entrevista, source_kind='notification_pdf').value, '2026-04-18')
+
+    def test_06_clean_digital_pdf_verified_tribunais_email_resolves_deterministically(self):
+        court_domain = 'tribunais' + '.org.pt'
+        court_email = f'testecidade.judicial@{court_domain}'
+        self.paths.court_emails.write_text(json.dumps([{
+            'key': 'beja-local-test',
+            'name': 'Tribunal Judicial da Comarca de Teste Cidade - Juízo Local Criminal',
+            'city': 'Teste Cidade',
+            'email': court_email,
+            'payment_entity_aliases': [],
+        }]), encoding='utf-8')
+        self.paths.known_destinations.write_text(json.dumps([{
+            'destination': 'Teste Cidade',
+            'km_one_way': 42,
+            'institution_examples': ['Juízo Local Criminal', 'Teste Cidade'],
+        }]), encoding='utf-8')
+        text = (
+            'Tribunal Judicial da Comarca de Teste Cidade\n'
+            'Processo 503/26.0TSTXX\n'
+            'Comparecer como intérprete no dia 20/05/2026.\n'
+            f'Contacto: {court_email}'
+        )
+        fields = services.extract_candidate_fields(text, self.paths, source_kind='notification_pdf')
+        self.assertEqual(fields['payment_entity'], 'Tribunal Judicial da Comarca de Teste Cidade - Juízo Local Criminal')
+        self.assertEqual(fields['service_place'], 'Tribunal Judicial da Comarca de Teste Cidade - Juízo Local Criminal')
+        self.assertEqual(fields['km_one_way'], 42)
+        self.assertIn('Tribunal Judicial da Comarca de Teste Cidade', fields['addressee'])
+
+    def test_07_noncourt_gnr_with_court_email_does_not_hallucinate_court(self):
+        court_domain = 'tribunais' + '.org.pt'
+        court_email = f'court@{court_domain}'
+        self.paths.court_emails.write_text(json.dumps([{
+            'key': 'example-court',
+            'name': 'Tribunal de Example City',
+            'city': 'Example City',
+            'email': court_email,
+            'payment_entity_aliases': [],
+        }]), encoding='utf-8')
+        text = (
+            'NUIPC 504/26.0TSTXX\n'
+            'Serviço de interpretação realizado em 04/05/2026\n'
+            'Local: Posto Territorial de Serpa\n'
+            f'Email: {court_email}'
+        )
+        fields = services.extract_candidate_fields(text, self.paths, source_kind='notification_pdf')
+        self.assertNotIn('payment_entity', fields)
+        self.assertEqual(fields['service_entity_type'], 'gnr')
+
+    def test_08_mp_photo_recurring_header_with_intervening_case_line(self):
+        from honorarios_app.source_location import _recurring_header
+
+        venue = {
+            'service_entity_type': 'ministerio_publico',
+            'city': 'Fictional City',
+            'required_source_phrases': ['ministerio publico', 'local criminal'],
+        }
+        text = (
+            'Ministério Público\n'
+            'Processo: 505/26.0TSTXX\n'
+            'Procuradoria do Juízo Local Criminal de Fictional City\n'
+            'Texto do auto.'
+        )
+        result = _recurring_header(text, venue)
+        self.assertEqual(result.get('basis'), 'own_agency_unit_heading')
+        self.assertEqual(result['raw_excerpts'][0], 'Ministério Público')
+
+    def test_09_mp_comarca_and_pj_city_distance_lookup_with_ambiguity_guard(self):
+        from honorarios_app.personal_profiles import lookup_profile_distance
+
+        profile = {'travel_distances_by_city': {'Fictional City': 38, 'Other City': 75}}
+        self.assertEqual(
+            lookup_profile_distance(profile, 'Ministério Público - Procuradoria da República da Comarca de Fictional City'),
+            (38, 'Fictional City'),
+        )
+        self.assertEqual(
+            lookup_profile_distance(profile, 'Polícia Judiciária - Diretoria do Sul (Fictional City)'),
+            (38, 'Fictional City'),
+        )
+        self.assertEqual(
+            lookup_profile_distance(profile, 'Ministério Público - Comarca de Fictional City - Núcleo de Other City'),
+            (None, ''),
+        )
+
+    def test_10_photo_ungrounded_locality_does_not_block_venue_defaults(self):
+        intake = {'source_kind': 'photo', 'source_text': 'Guarda Nacional Republicana\nAuto de notícia\nCompareceu o intérprete.'}
+        recovery = {
+            'status': 'ok',
+            'raw_visible_text': intake['source_text'],
+            'fields': {'service_entity': 'Guarda Nacional Republicana', 'service_entity_type': 'gnr', 'locality': 'Fictional City'},
+        }
+        merged = merge_ai_recovery_into_intake(intake, recovery)
+        self.assertFalse(merged.get('service_place'))
+
+    def test_11_decisions_api_all_nine_calibrated_answers_wired(self):
+        self.assertEqual(
+            set(ai.GEMINI_DECISION_QUESTIONS),
+            {
+                'work_type',
+                'is_already_handled_police_fee_form',
+                'is_psp_pac_procedure',
+                'foreground_scope_clear',
+                'service_entity_type',
+                'has_multiple_distinct_cases',
+                'source_legibility',
+                'is_translation_payment_order',
+                'date_evidence_status',
+            },
+        )
+        normalized = {'fields': {}, 'case_numbers': ['506/26.0TSTXX'], 'source_scope': 'clear', 'warnings': []}
+        decisions = {
+            'status': 'ok',
+            'answers': {
+                'work_type': {'type': 'choice', 'choice': 'written_translation_only', 'confidence': 0.92},
+                'is_already_handled_police_fee_form': {'type': 'noul', 'noul': 0.91, 'confidence': 0.90},
+                'is_psp_pac_procedure': {'type': 'noul', 'noul': 0.91, 'confidence': 0.90},
+                'foreground_scope_clear': {'type': 'noul', 'noul': 0.95, 'confidence': 0.95},
+                'service_entity_type': {'type': 'choice', 'choice': 'ministerio_publico', 'confidence': 0.93},
+                'has_multiple_distinct_cases': {'type': 'noul', 'noul': 0.89, 'confidence': 0.91},
+                'source_legibility': {'type': 'score', 'score': 0.5, 'confidence': 0.90},
+                'is_translation_payment_order': {'type': 'noul', 'noul': 0.94, 'confidence': 0.92},
+                'date_evidence_status': {'type': 'choice', 'choice': 'future_scheduled_appointment', 'confidence': 0.90},
+            },
+        }
+        ai._corroborate_with_decisions(normalized, decisions)
+        codes = {flag['code'] for flag in decisions['flags']}
+        self.assertEqual(normalized['fields']['service_entity_type'], 'ministerio_publico')
+        self.assertTrue({
+            'possible_police_fee_form',
+            'possible_psp_pac',
+            'possible_written_translation',
+            'low_source_legibility',
+            'possible_missed_additional_case',
+            'possible_translation_payment_order',
+            'date_future_appointment',
+        }.issubset(codes))
+
+    def test_12_clean_digital_pdf_fast_path_post_ocr_decisions_and_retry_resilience(self):
+        orig_client = ai.httpx.Client
+        clean_pdf_text = (
+            'Tribunal Judicial da Comarca de Teste\nProcesso 507/26.0TSTXX\n'
+            'Notificação de pagamento ao tradutor/intérprete; emissão em 2026-06-01.\n'
+            'Despacho detalhado com mais de cento e vinte caracteres para triagem de texto limpa sem OCR visual.'
+        )
+        seen_bodies: list[tuple[str, dict]] = []
+        dec_attempt = {'count': 0}
+
+        def fast_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            seen_bodies.append((str(request.url), body))
+            if str(request.url) == ai.GEMINI_DECISIONS_URL:
+                dec_attempt['count'] += 1
+                if dec_attempt['count'] == 1:
+                    return ai.httpx.Response(503, text='transient overload')
+                return ai.httpx.Response(200, json={
+                    'answers': {'is_translation_payment_order': {'noul': 0.92, 'confidence': 0.91}},
+                    'usage': {'total_input_tokens': 88, 'total_output_tokens': 0, 'total_tokens': 88},
+                })
+            raise AssertionError(f'Interactions vision URL should be bypassed, got: {request.url}')
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai, '_TRANSIENT_HTTP_RETRY_DELAYS', (0.0, 0.0)), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(fast_handler), **kw)):
+            fast_res = ai.recover_source_with_ai(
+                filename='digital_notice.pdf',
+                content_type='application/pdf',
+                content=b'%PDF-1.4\n%%EOF\n',
+                source_kind='notification_pdf',
+                deterministic_text=clean_pdf_text,
+                mode='auto',
+                config_path=self.paths.ai_config,
+            )
+
+        self.assertEqual(fast_res['status'], 'ok')
+        self.assertEqual(fast_res['model'], 'gemini-decision-1')
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertTrue(all(url == ai.GEMINI_DECISIONS_URL for url, _b in seen_bodies))
+        self.assertTrue(all(item.get('type') == 'text' for item in seen_bodies[1][1]['input']))
+        self.assertNotIn('gemini-4-neon', json.dumps(fast_res))
+
+        # Non-recitation failure falling back to Windows OCR also gets text-only Decisions triage.
+        buf = BytesIO()
+        Image.new('RGB', (40, 40), 'white').save(buf, format='PNG')
+        post_ocr_urls: list[tuple[str, dict]] = []
+
+        def ocr_fallback_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            post_ocr_urls.append((str(request.url), body))
+            if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
+                return ai.httpx.Response(500, json={'error': {'message': 'internal error'}})
+            return ai.httpx.Response(200, json={
+                'answers': {'date_evidence_status': {'choice': 'document_issue_date_only', 'confidence': 0.90}},
+                'usage': {'total_input_tokens': 40, 'total_output_tokens': 0, 'total_tokens': 40},
+            })
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai, '_TRANSIENT_HTTP_RETRY_DELAYS', (0.0, 0.0)), \
+             patch.object(ai, 'windows_ocr_available', return_value=True), \
+             patch.object(ai, 'recognize_image_bytes_with_windows_ocr', return_value={'status': 'ok', 'text': 'Tribunal\nData emissão 2026-05-01'}), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(ocr_fallback_handler), **kw)):
+            ocr_res = ai.recover_source_with_ai(
+                filename='fallback.png',
+                content_type='image/png',
+                content=buf.getvalue(),
+                source_kind='photo',
+                mode='auto',
+                config_path=self.paths.ai_config,
+            )
+
+        self.assertEqual(ocr_res['status'], 'ok')
+        self.assertEqual(ocr_res['provider'], 'windows_ocr')
+        self.assertEqual(ocr_res['decisions']['status'], 'ok')
+        self.assertIn(ai.GEMINI_DECISIONS_URL, [url for url, _b in post_ocr_urls])
+        self.assertNotIn('gemini-4-neon', json.dumps(ocr_res))
+
+
 if __name__ == '__main__':
     unittest.main()

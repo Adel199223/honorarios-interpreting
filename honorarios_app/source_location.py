@@ -137,6 +137,10 @@ def _recurring_header(text: str, venue: dict[str, Any]) -> dict[str, Any]:
     issuer = []
     for raw in lines[start:]:
         if issuer and re.search(r'\b\d+\s*/\s*\d{2}\s*\.\s*\d?[A-Za-z]', raw):
+            if len(issuer) == 1 and re.fullmatch(
+                    r'\s*(?:Processo|Refer[eê]ncia|NUIPC|Proc\.?)?\s*:?\s*[0-9]+\s*/\s*\d{2}\s*\.\s*[0-9A-Za-z]{2,12}\s*',
+                    raw, re.IGNORECASE):
+                continue
             break
         issuer.append(raw)
     if any(raw.lstrip().startswith(('"', "'", '“', '”', '«', '»', '‘', '’', '>')) for raw in issuer):

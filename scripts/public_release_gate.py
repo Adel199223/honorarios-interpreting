@@ -78,6 +78,9 @@ PRIVATE_PATTERNS = [
     ("google_refresh_token", re.compile(r"\b1//[A-Za-z0-9_\-\.]{20,}\b")),
     ("github_token", re.compile(r"\bgh[opsu]_[A-Za-z0-9_]{20,}\b")),
 ]
+NUIPC_CASE_RE = re.compile(r"\b(\d{1,6})/(\d{2})\.(\d[A-Z0-9]{3,8})\b")
+SYNTHETIC_CASE_SUFFIX_TOKENS = ("TEST", "TST", "SMOKE", "EXMPL", "EXAMPLE", "SYNTH", "FAKE", "ZZ", "MOCK", "DEMO", "REPL", "CALLER", "IAB", "WHEEL", "GDABC", "GDXYZ")
+LEGACY_PUBLIC_PLACEHOLDER_CASES = frozenset({"398/24.5T8BJA", "86/26.8GAFAL", "330/25.9GDSRP"})
 
 
 def _relative(path: Path, root: Path) -> str:
@@ -149,6 +152,21 @@ def _scan_content(root: Path, *, max_findings: int = 100) -> list[dict[str, Any]
                     "path": _relative(path, root),
                     "line": line,
                     "match_preview": match.group(0)[:80],
+                })
+                if len(findings) >= max_findings:
+                    return findings
+        if _relative(path, root).startswith(("tests/", "examples/", "docs/", "honorarios_app/")) and _relative(path, root) not in {"tests/test_public_repo_gate.py", "scripts/public_repo_gate.py"}:
+            for match in NUIPC_CASE_RE.finditer(text):
+                suffix = match.group(3).upper()
+                if any(tok in suffix for tok in SYNTHETIC_CASE_SUFFIX_TOKENS):
+                    continue
+                if match.group(0).upper() in LEGACY_PUBLIC_PLACEHOLDER_CASES:
+                    continue
+                findings.append({
+                    "kind": "real_nuipc_case_number",
+                    "path": _relative(path, root),
+                    "line": text.count("\n", 0, match.start()) + 1,
+                    "match_preview": f"NUIPC suffix {len(suffix)} chars",
                 })
                 if len(findings) >= max_findings:
                     return findings

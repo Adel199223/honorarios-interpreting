@@ -1,5 +1,18 @@
 # Next Thread Handoff
 
+## Hybrid Gemini Decisions API, PDF intake hardening, cross-module reuse & privacy gates — 2026-12-04
+
+- **Hybrid Gemini Decisions API (`gemini-decision-1`) architecture**:
+  - Extended `GEMINI_DECISION_QUESTIONS` (`honorarios_app/ai_recovery.py`) from 7 to 9 calibrated questions (`is_translation_payment_order`, `date_evidence_status`) and wired all 9 calibrated answers inside `_corroborate_with_decisions()` without overriding explicit user/profile inputs.
+  - Added `pdf_text_layer_is_clean()`, text-only `evaluate_source_decisions(..., text_only=True)`, clean digital-PDF text-only Decisions fast path (skipping `pdftoppm` and `gemini-3.8-flash` vision re-OCR when clean text + Decisions succeed), post-`Windows.Media.Ocr` text-only Decisions triage (only when `not recitation_blocked`), and bounded retry handling on transient `429`/`502`/`503`/`504` / timeout errors (never auto-escalating to `gemini-4-neon`).
+  - Comparable 39-doc isolated benchmark (`Previously evaluated 39-doc corpus`, Hybrid Variant C): `39/39` (`100%`) case accuracy, `15/39` ready (`+36%` vs `11/39` baseline) + `3` policy-excluded `set_aside`, `52` total questions (`-20%` vs `65`), `9,270 ms` mean latency (digital PDFs `2,323 ms`), `$0.002579/doc` mean cost, `0` critical false-ready, and `0` email leaks.
+- **Digital & scanned PDF intake + distance/venue fixes**:
+  - Blocked procedural/statutory boilerplate (`cinco dias imediatos`, `termos da tabela`, `autos acima referenciados`, `interrogatório de fls`) from `explicit_service_places()` (`scripts/source_parsing.py`), added wrapped `DD-MM-\nYYYY` and `(?:\bno\s+)?proximo\s+dia` / `entrevista` appointment date parsing, and distinguished pure written-translation payment dispatches with compound `tradutor/interprete` (`Hold-15` class) in `scripts/source_classification.py` while keeping all ambiguous mixed cases gated.
+  - Allowed single intervening case lines in MP `_recurring_header()` (`honorarios_app/source_location.py`), expanded `lookup_profile_distance()` for `DIAP`/comarca/trailing `(City)` headers (`honorarios_app/personal_profiles.py`), enabled corroborated `@tribunais.org.pt` court directory lookup in `extract_candidate_fields()`, prevented ungrounded AI `locality` on photos from blocking GPS venue / GNR capture-city defaults, added `pdftoppm -r 200`, and flagged already-issued fee-note notices (`already_issued_fee_note`) in `honorarios_app/source_evidence.py`.
+- **Safe cross-module reuse & privacy gates**:
+  - Added `normalizeLegalPdfPrefillPayload` (`honorarios_app/static/gmail_auth_presentation.js` / `review_guidance.js` / `app.js`) keeping `service_date` empty on `translation_reference_only` imports, plus read-only `related_case_records_for_intake()` (`honorarios_app/services.py`) matching local Honorários ledgers without merging databases.
+  - Upgraded `scripts/public_repo_gate.py` (`--outgoing`, `--history`, `--check-ref`, real Portuguese NUIPC comarca detection), `scripts/public_release_gate.py`, added `.githooks/pre-push` (blocking `backup/*` / `pre-privacy-scrub` pushes), and cached `uv` dependencies + PR `concurrency` in `.github/workflows/python-package.yml`.
+
 ## Canonical template restoration, draft-only hardening, and unified integration — 2026-12-04
 
 - **Git checkpoints & isolation**:

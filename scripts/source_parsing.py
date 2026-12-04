@@ -30,7 +30,8 @@ OTHER_DATE_RE = re.compile(
 )
 APPOINTMENT_DATE_RE = re.compile(
     r"\b(?:agendad[oa]|marcad[oa]|designad[oa]|convocad[oa]|comparecer|compareca|"
-    r"tera lugar|no proximo dia|para o dia|scheduled|appointment)\b"
+    r"tera lugar|(?:no\s+)?proximo\s+dia|para\s+o\s+dia|"
+    r"realizar(?:\s+(?:a|o|um|uma))?\s+entrevista|entrevista|scheduled|appointment)\b"
 )
 DOCUMENT_DATE_RE = re.compile(
     r"\b(?:emitid[oa]|emissao|expedid[oa]|assinad[oa]|enviad[oa]|"
@@ -49,7 +50,7 @@ OTHER_ATTENDEE_RE = re.compile(
     r"(?:deve|devem|devera|deverao)\s+comparecer|comparec(?:eu|era|em))\b|"
     r"\bnotifica-se\s+(?:o|a|os|as)\s+(?:arguid[oa]s?|testemunhas?|ofendid[oa]s?)\b"
 )
-WRAPPED_DATE_LINK_RE = re.compile(r"(?:\b(?:em|no dia|na data|data de)\s*|:)\s*$")
+WRAPPED_DATE_LINK_RE = re.compile(r"(?:\b(?:em|no dia|na data|data de|proximo dia|para o dia)\s*|:)\s*$")
 PLACE_ANCHOR_RE = re.compile(
     r"\b(?:local(?: da diligencia| do servico| de realizacao)?\s*:|"
     r"servico(?: de interpretacao)?|interpretacao|diligencia|audiencia|"
@@ -62,9 +63,14 @@ PLACE_END_RE = re.compile(
     r"processo|nuipc|para\s+|e\s+(?:no|na|em)\s+)"
 )
 NON_PLACE_START_RE = re.compile(
-    r"^(?:(?:no|na|nos|nas|em|o|a|os|as|proprio|propria|mesmo|mesma)\s+)*"
-    r"(?:dia|data|ambito|periodo|prazo|processo|diligencia|audiencia|pagamento|"
-    r"interpretacao|servico|lingua|portugues|ingles|arabe)\b"
+    r"^(?:(?:no|na|nos|nas|em|o|a|os|as|proprio|propria|mesmo|mesma|presente|presentes|citad[oa]s?|referid[oa]s?|indicad[oa]s?|supramencionad[oa]s?)\s+)*"
+    r"(?:dia|dias|data|ambito|periodo|prazo|termos?|autos|processo|procedimento|inquerito|instrucao|julgamento|debate|"
+    r"interrogatorio|depoimento|declaracoes|inquiricao|buscas?|exame|pericia|translacao|traducao|"
+    r"diligencia|audiencia|pagamento|interpretacao|servico|lingua|portugues|ingles|arabe|"
+    r"fls\.?|folhas?|artigo|art\.?|numero|tabela|anex[oa]|norma|lei|decreto|portaria|regulamento|codigo|"
+    r"despacho|sentenca|acordao|mandado|notificacao|oficio|cumprimento|sequencia|conformidade|exercicio|"
+    r"qualidade|efeito|favor|nome|parte|virtude|consequencia|resposta|execucao|recurso|"
+    r"(?:um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|\d+)\s+(?:dias?|meses?|anos?|horas?|minutos?|palavras?|folhas?|fls\.?))\b"
 )
 WRAPPED_PLACE_LINK_RE = re.compile(r"\b(?:no|na|nos|nas|em)\s*$")
 INSTITUTION_START_RE = re.compile(
@@ -100,7 +106,7 @@ def _date_role(text: str, start: int, end: int, *, notification: bool = False) -
         # completed sentence, or unrelated header that has no date connector.
         if WRAPPED_DATE_LINK_RE.search(previous_clause) and (
             SERVICE_DATE_RE.search(previous_clause) or OTHER_DATE_RE.search(previous_clause)
-            or DOCUMENT_DATE_RE.search(previous_clause)
+            or DOCUMENT_DATE_RE.search(previous_clause) or APPOINTMENT_DATE_RE.search(previous_clause)
         ):
             left_boundary = previous_clause_start
     right_positions = [position for char in "\n;.!?" if (position := text.find(char, end)) >= 0]
@@ -136,7 +142,11 @@ def _date_role(text: str, start: int, end: int, *, notification: bool = False) -
 
 
 def service_date_evidence(text: str, *, source_kind: str = "") -> ServiceDateEvidence:
-    normalized = normalize_text(text or "")
+    normalized = re.sub(
+        r"(\b\d{1,2}[/-]\d{1,2}[/-])\s*\n\s*(20\d{2}\b)",
+        r"\1\2",
+        normalize_text(text or ""),
+    )
     notification = source_kind == "notification_pdf"
     found: list[tuple[str, str]] = []
     for match in DATE_RE.finditer(normalized):
@@ -201,7 +211,14 @@ def _place_tail(raw_text: str) -> str:
     if NON_PLACE_START_RE.search(normalized.strip()):
         return ""
     boundary = PLACE_END_RE.search(normalized)
-    return raw_text[:boundary.start() if boundary else len(raw_text)].strip(" :,-")
+    candidate = raw_text[:boundary.start() if boundary else len(raw_text)].strip(" :,-")
+    normalized_candidate = normalize_text(candidate).strip()
+    if (not normalized_candidate
+            or NON_PLACE_START_RE.search(normalized_candidate)
+            or re.search(r"(?:^|\s)(?:a|ao|de|do|da|dos|das|em|no|na|para|por)$", normalized_candidate)
+            or re.search(r"\b(?:fls\.?|folhas?|acima referenciad|tabela\s+[ivx0-9]+|dias?\s+imediatos)\b", normalized_candidate)):
+        return ""
+    return candidate
 
 
 def _place_continuation(line: str) -> bool:

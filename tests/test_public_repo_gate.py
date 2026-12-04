@@ -212,6 +212,44 @@ class PublicRepoGateTests(unittest.TestCase):
             self.assertEqual(blocked_key["status"], "blocked")
             self.assertEqual(blocked_key["content_findings"][0]["kind"], "gemini_api_key")
 
+    def test_blocks_real_nuipc_comarca_in_outgoing_diff_and_forbids_backup_refs(self):
+        import subprocess
+        from scripts.public_repo_gate import analyze_outgoing, is_forbidden_push_ref
+
+        self.assertTrue(is_forbidden_push_ref("backup/pre-privacy-scrub-20261204"))
+        self.assertTrue(is_forbidden_push_ref("refs/heads/pre-privacy-scrub"))
+        self.assertFalse(is_forbidden_push_ref("feat/decisions-intake-privacy-hardening"))
+
+        blocked_nuipc = analyze_candidates([
+            CandidateFile("tests/new_leak.py", b"CASE = '144/26.0ABCDE'\n"),
+        ])
+        self.assertEqual(blocked_nuipc["status"], "blocked")
+        self.assertEqual(blocked_nuipc["content_findings"][0]["kind"], "real_nuipc_case_number")
+
+        allowed_synth = analyze_candidates([
+            CandidateFile("tests/new_ok.py", b"CASE = '144/26.0TSTXX'\n"),
+        ])
+        self.assertEqual(allowed_synth["status"], "ready")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+            (repo / "tests").mkdir()
+            (repo / "tests" / "ok.py").write_text("C = '1/26.0TSTXX'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True)
+
+            (repo / "tests" / "ok.py").write_text("C = '1/26.0T8BJA'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "leak"], cwd=repo, check=True, capture_output=True)
+
+            out = analyze_outgoing(repo)
+            self.assertEqual(out["status"], "blocked")
+            self.assertEqual(out["content_findings"][0]["kind"], "real_nuipc_case_number")
+
 
 if __name__ == "__main__":
     unittest.main()

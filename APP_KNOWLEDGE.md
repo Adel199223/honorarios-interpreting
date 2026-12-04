@@ -1,5 +1,17 @@
 # LegalPDF Honorários app knowledge
 
+## Hybrid Gemini Decisions API, intake hardening, cross-module reuse & privacy gates — 4 December 2026
+
+- **Hybrid Gemini Decisions API (`gemini-decision-1`)**:
+  - Extended `GEMINI_DECISION_QUESTIONS` (`honorarios_app/ai_recovery.py`) from 7 to 9 calibrated questions (`is_translation_payment_order`, `date_evidence_status`) and wired all 9 calibrated answers in `_corroborate_with_decisions()` without overriding explicit user/profile selections.
+  - Added `pdf_text_layer_is_clean()`, text-only `evaluate_source_decisions(..., text_only=True)`, clean digital-PDF text-only Decisions fast path (skipping `pdftoppm` and `gemini-3.8-flash` vision re-OCR when clean PDF text + Decisions succeed), post-`Windows.Media.Ocr` text-only Decisions triage (only when `not recitation_blocked`), and bounded `_post_with_transient_retry` (`429`/`502`/`503`/`504`/timeout/connect retry, never auto-escalating to `gemini-4-neon`).
+- **Digital & scanned PDF intake + distance/venue fixes**:
+  - Filtered procedural/statutory boilerplate out of `explicit_service_places()`, expanded wrapped appointment date parsing (`(?:\bno\s+)?proximo\s+dia`, `realizar ... entrevista`, split `DD-MM-\nYYYY`) in `scripts/source_parsing.py`, and separated pure written-translation payment orders using slash-compound `tradutor/interprete` (`scripts/source_classification.py`) while keeping ambiguous mixed notices blocked for confirmation.
+  - Allowed single intervening case lines in `_recurring_header()` (`honorarios_app/source_location.py`), expanded `lookup_profile_distance()` (`honorarios_app/personal_profiles.py`) for `DIAP`/comarca/trailing `(City)` headers, added judicial-corroborated `@tribunais.org.pt` resolution in `extract_candidate_fields()`, prevented ungrounded AI `locality` on photos from blocking GPS venue / GNR capture-city defaults, added `pdftoppm -r 200` (`honorarios_app/services.py`), and flagged already-issued fee-note notices (`already_issued_fee_note`) in `honorarios_app/source_evidence.py`.
+- **Safe cross-module reuse & hardened public/privacy gates**:
+  - Added `normalizeLegalPdfPrefillPayload` (`honorarios_app/static/gmail_auth_presentation.js`, `review_guidance.js`, `app.js`) preserving blank `service_date` on `translation_reference_only` handoffs from Translate, plus read-only `related_case_records_for_intake()` (`honorarios_app/services.py`) matching local Honorários ledgers.
+  - Hardened `scripts/public_repo_gate.py` (`--outgoing`, `--history`, `--check-ref`, real Portuguese NUIPC comarca suffix detection), `scripts/public_release_gate.py`, and `.githooks/pre-push` (blocking `backup/*` / `pre-privacy-scrub` pushes), plus `.github/workflows/python-package.yml` (`concurrency` + `setup-uv` cache).
+
 ## Canonical template restoration, draft-only hardening, and unified LegalPDF Translate mount — 4 December 2026, completed locally
 
 Completed on branch `feat/honorarios-template-and-integration` above checkpoint `fd436aa`:

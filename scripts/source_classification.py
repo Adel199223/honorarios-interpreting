@@ -46,8 +46,18 @@ def translation_indicators(intake: dict[str, Any]) -> list[str]:
     return matches
 
 
+TRANSLATION_PAYMENT_ORDER_RE = re.compile(
+    r"\b(?:pagamento\s+de\s+(?:honorarios\s+(?:de|pela)\s+)?traducao|"
+    r"honorarios\s+(?:de|pela)\s+traducao|"
+    r"nota\s+de\s+honorarios.*traducao|"
+    r"\d+(?:[.,]\d+)?\s+palavras\s*(?:x|\*)\s*(?:eur|€)?\s*\d+[.,]\d+)\b"
+)
+COMPOUND_TRANSLATOR_INTERPRETER_RE = re.compile(r"\b(?:tradutor\s*/\s*interprete|interprete\s*/\s*tradutor)\b")
+STANDALONE_INTERPRETING_ATTENDANCE_RE = re.compile(
+    r"\b(?:interpretacao|comparecer|comparecimento|compareceu|audiencia|diligencia\s+de\s+interpretacao|interrogatorio)\b"
+)
 INTERPRETING_RE = re.compile(r'\b(?:interprete|interpretacao|interpreter|interpreting)\b')
-APPOINTMENT_RE = re.compile(r'\b(?:comparecer|comparecimento|presenca|audiencia|diligencia|appointment|attend|hearing)\b')
+APPOINTMENT_RE = re.compile(r'\b(?:comparecer|comparecimento|presenca|audiencia|diligencia|entrevista|appointment|attend|hearing)\b')
 ASSIGNMENT_RE = re.compile(r'\b(?:comparecer|comparecimento|presenca|attend|nomead[oa]|designad[oa]|convocad[oa]|appointed|assigned)\b')
 DATE_RE = re.compile(r'\b(?:20\d{2}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]20\d{2}|\d{1,2}\s+de\s+(?:janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\s+de\s+20\d{2})\b')
 UNCERTAIN_RE = re.compile(r'\b(?:nao|not|sem|eventual|eventualmente|caso|se necessario|if needed|may|podera|dispensad[oa]|cancelad[oa]|anulad[oa]|adiad[oa]|desmarcad[oa])\b')
@@ -79,6 +89,18 @@ def explicit_interpreting_assignment(intake: dict[str, Any]) -> bool:
     return False
 
 
+def is_pure_translation_payment_order(text: str) -> bool:
+    """Return True when the text pays only for a written translation and any
+    interpreter mention is strictly the slash-paired statutory role label."""
+    normalized = normalize_text(text or "")
+    if not TRANSLATION_PAYMENT_ORDER_RE.search(normalized):
+        return False
+    without_slash_title = COMPOUND_TRANSLATOR_INTERPRETER_RE.sub("tradutor", normalized)
+    if INTERPRETING_RE.search(without_slash_title):
+        return False
+    return not STANDALONE_INTERPRETING_ATTENDANCE_RE.search(without_slash_title)
+
+
 def classify_source_work(intake: dict[str, Any]) -> str:
     if not translation_indicators(intake):
         return 'interpreting'
@@ -86,9 +108,11 @@ def classify_source_work(intake: dict[str, Any]) -> str:
     if not INTERPRETING_RE.search(visible):
         return 'translation'
     confirmation = intake.get('mixed_notice_scope') if intake.get('mixed_notice_scope_fingerprint') == source_scope_fingerprint(intake) else ''
-    if confirmation == 'translation-only':
+    if confirmation == 'interpreting-only':
+        return 'mixed_interpreting'
+    if confirmation == 'translation-only' or is_pure_translation_payment_order(visible):
         return 'translation'
-    if explicit_interpreting_assignment(intake) or confirmation == 'interpreting-only':
+    if explicit_interpreting_assignment(intake):
         return 'mixed_interpreting'
     return 'ambiguous_mixed'
 

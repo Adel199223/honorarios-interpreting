@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
+import re
 from typing import Any
 import unicodedata
 
@@ -738,6 +739,20 @@ def build_source_attention(
             "review",
             "Inspect source quality",
             "; ".join(cleaned_warnings[:3]),
+        ))
+
+    combined_notice_text = fold_match_text(
+        f"{candidate.get('source_text') or ''}\n{ai_recovery.get('raw_visible_text') or ''}"
+    )
+    if combined_notice_text and re.search(
+        r"\b(?:foi\s+emitida\s+a\s+nota\s+de\s+honorarios|nota\s+de\s+honorarios\b[^\n.]{0,60}\bemitida)\b",
+        combined_notice_text,
+    ):
+        flags.append(_attention_flag(
+            "already_issued_fee_note",
+            "review",
+            "Existing fee note notice",
+            "This notice appears to report an already-issued fee note or reimbursement rather than a new claimable interpreting attendance. Confirm before creating a duplicate request.",
         ))
 
     ai_status = str(ai_recovery.get("status") or "").strip()

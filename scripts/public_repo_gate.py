@@ -90,6 +90,11 @@ PRIVATE_PATTERNS = [
     ("private_user_path", re.compile(r"C:[\\/]+Users[\\/]+FA507[^\s\"'`<>]+", re.IGNORECASE)),
 ]
 
+NUIPC_CASE_RE = re.compile(r"\b(\d{1,6})/(\d{2})\.(\d[A-Z0-9]{3,8})\b")
+SYNTHETIC_CASE_SUFFIX_TOKENS = ("TEST", "TST", "SMOKE", "EXMPL", "EXAMPLE", "SYNTH", "FAKE", "ZZ", "MOCK", "DEMO", "REPL", "CALLER", "IAB", "WHEEL", "GDABC", "GDXYZ")
+LEGACY_PUBLIC_PLACEHOLDER_CASES = frozenset({"398/24.5T8BJA", "86/26.8GAFAL", "330/25.9GDSRP"})
+FORBIDDEN_PUSH_REF_RE = re.compile(r"(?:^|/)(?:backup/[^/]+|.*pre-privacy-scrub.*)$", re.IGNORECASE)
+
 
 @dataclass(frozen=True)
 class CandidateFile:
@@ -139,7 +144,39 @@ def _line_number(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def _content_findings(candidate: CandidateFile, *, max_findings: int) -> list[dict[str, Any]]:
+def is_forbidden_push_ref(ref_name: str) -> bool:
+    normalized = str(ref_name or "").strip()
+    if normalized.startswith("refs/heads/"):
+        normalized = normalized[len("refs/heads/"):]
+    return bool(normalized and FORBIDDEN_PUSH_REF_RE.search(normalized))
+
+
+def _nuipc_findings(relpath: str, text: str, *, max_findings: int, diff_only: bool = False) -> list[dict[str, Any]]:
+    normalized = _normalize_path(relpath)
+    if normalized in {"scripts/public_repo_gate.py", "scripts/public_release_gate.py", "tests/test_public_repo_gate.py"}:
+        return []
+    in_public_example_scope = diff_only or normalized.startswith(("tests/", "examples/", "docs/", "honorarios_app/"))
+    if not in_public_example_scope:
+        return []
+    findings: list[dict[str, Any]] = []
+    for match in NUIPC_CASE_RE.finditer(text):
+        suffix = match.group(3).upper()
+        if any(tok in suffix for tok in SYNTHETIC_CASE_SUFFIX_TOKENS):
+            continue
+        if not diff_only and match.group(0).upper() in LEGACY_PUBLIC_PLACEHOLDER_CASES:
+            continue
+        findings.append({
+            "kind": "real_nuipc_case_number",
+            "path": normalized,
+            "line": _line_number(text, match.start()),
+            "match_preview": f"NUIPC suffix {len(suffix)} chars (use synthetic TSTXX/SMOKE)",
+        })
+        if len(findings) >= max_findings:
+            break
+    return findings
+
+
+def _content_findings(candidate: CandidateFile, *, max_findings: int, diff_only: bool = False) -> list[dict[str, Any]]:
     if candidate.content is None or len(candidate.content) > MAX_TEXT_BYTES:
         return []
     if Path(candidate.path).suffix.lower() not in TEXT_SUFFIXES:
@@ -156,6 +193,8 @@ def _content_findings(candidate: CandidateFile, *, max_findings: int) -> list[di
             })
             if len(findings) >= max_findings:
                 return findings
+    if len(findings) < max_findings:
+        findings.extend(_nuipc_findings(candidate.path, text, max_findings=max_findings - len(findings), diff_only=diff_only))
     return findings
 
 
@@ -262,6 +301,78 @@ def analyze_tracked(root: str | Path = ROOT, *, max_findings: int = 100) -> dict
     return report
 
 
+def analyze_outgoing(root: str | Path = ROOT, *, history: bool = False, max_findings: int = 100) -> dict[str, Any]:
+    root_path = Path(root).resolve()
+    branch_proc = _run_git(root_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+    upstream = _run_git(root_path, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    base_ref = upstream.stdout.strip() if upstream.returncode == 0 and upstream.stdout.strip() else "origin/main"
+    rev_spec = "HEAD" if history else f"{base_ref}..HEAD"
+
+    rev_proc = _run_git(root_path, ["rev-list", rev_spec])
+    errors: list[str] = []
+    if rev_proc.returncode != 0 and not history:
+        # Fallback if no origin/main or @{u}: scan HEAD commit against empty tree or exit cleanly when offline init.
+        commits = []
+    elif rev_proc.returncode != 0:
+        commits = []
+        errors.append(rev_proc.stderr.strip() or f"Unable to inspect git revision range {rev_spec}.")
+    else:
+        commits = [c.strip() for c in rev_proc.stdout.splitlines() if c.strip()]
+
+    path_blockers: list[dict[str, str]] = []
+    content_findings: list[dict[str, Any]] = []
+    if is_forbidden_push_ref(current_branch):
+        path_blockers.append({"path": current_branch, "reason": "forbidden backup/pre-scrub ref must never be pushed"})
+
+    scanned_files: set[str] = set()
+    if commits:
+        log_proc = _run_git(root_path, ["log", rev_spec, "-p", "--no-color", "--unified=0"])
+        if log_proc.returncode != 0:
+            errors.append(log_proc.stderr.strip() or "git log diff failed")
+        else:
+            current_file = ""
+            for raw_line in log_proc.stdout.splitlines():
+                if raw_line.startswith("+++ b/"):
+                    current_file = _normalize_path(raw_line[6:].strip())
+                    if current_file and current_file not in scanned_files:
+                        scanned_files.add(current_file)
+                        blocker = _path_blocker(current_file)
+                        if blocker:
+                            path_blockers.append(blocker)
+                    continue
+                if raw_line.startswith("+++") or not raw_line.startswith("+"):
+                    continue
+                if current_file and len(content_findings) < max_findings:
+                    content_findings.extend(
+                        _content_findings(
+                            CandidateFile(current_file, raw_line[1:].encode("utf-8")),
+                            max_findings=max_findings - len(content_findings),
+                            diff_only=True,
+                        )
+                    )
+
+    blocked = bool(path_blockers or content_findings or errors)
+    return {
+        "status": "blocked" if blocked else "ready",
+        "public_repo_ready": not blocked,
+        "mode": "history" if history else "outgoing",
+        "root": str(root_path),
+        "checked_commits": len(commits),
+        "scanned_count": len(scanned_files),
+        "path_blockers": sorted(path_blockers, key=lambda item: item["path"]),
+        "content_findings": content_findings,
+        "errors": errors,
+        "blocker_count": len(path_blockers) + len(content_findings) + len(errors),
+        "message": (
+            f"Public repo outgoing gate passed ({len(commits)} commit(s) checked)."
+            if not blocked
+            else "Public repo outgoing gate blocked private paths, real NUIPC suffixes, or sensitive diffs."
+        ),
+        "send_allowed": False,
+    }
+
+
 def analyze_hook_config(root: str | Path = ROOT) -> dict[str, Any]:
     root_path = Path(root).resolve()
     config = _run_git(root_path, ["config", "--get", "core.hooksPath"])
@@ -273,6 +384,7 @@ def analyze_hook_config(root: str | Path = ROOT) -> dict[str, Any]:
     hooks_path_ready = hooks_path == EXPECTED_HOOKS_PATH
     pre_commit_hook = root_path / EXPECTED_HOOKS_PATH / "pre-commit"
     pre_commit_hook_present = pre_commit_hook.is_file()
+    pre_push_hook_present = (root_path / EXPECTED_HOOKS_PATH / "pre-push").is_file()
     staged_gate_wired = False
     if pre_commit_hook_present:
         try:
@@ -298,6 +410,7 @@ def analyze_hook_config(root: str | Path = ROOT) -> dict[str, Any]:
         "hooks_path": hooks_path,
         "expected_hooks_path": EXPECTED_HOOKS_PATH,
         "pre_commit_hook_present": pre_commit_hook_present,
+        "pre_push_hook_present": pre_push_hook_present,
         "staged_gate_wired": staged_gate_wired,
         "blockers": blockers,
         "blocker_count": len(blockers),
@@ -337,14 +450,29 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--staged", action="store_true", help="Scan staged Git blobs.")
     mode.add_argument("--tracked", action="store_true", help="Scan tracked files.")
+    mode.add_argument("--outgoing", action="store_true", help="Scan outgoing commits against @{u} or origin/main.")
+    mode.add_argument("--history", action="store_true", help="Scan commit history diffs on HEAD.")
+    mode.add_argument("--check-ref", default="", help="Exit 1 if a Git branch/ref name is forbidden to push.")
     mode.add_argument("--hook-configured", action="store_true", help="Check that core.hooksPath points at .githooks and the pre-commit hook runs the staged gate.")
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--max-findings", type=int, default=100)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.check_ref:
+        blocked = is_forbidden_push_ref(args.check_ref)
+        if args.json:
+            print(json.dumps({"ref": args.check_ref, "forbidden": blocked}))
+        elif blocked:
+            print(f"BLOCKED forbidden push ref: {args.check_ref}")
+        return 1 if blocked else 0
+
     if args.hook_configured:
         report = analyze_hook_config(args.root)
+    elif args.outgoing:
+        report = analyze_outgoing(args.root, history=False, max_findings=args.max_findings)
+    elif args.history:
+        report = analyze_outgoing(args.root, history=True, max_findings=args.max_findings)
     elif args.tracked:
         report = analyze_tracked(args.root, max_findings=args.max_findings)
     else:

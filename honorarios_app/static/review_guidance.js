@@ -539,5 +539,7 @@ export {
   formatAiStatusPresentation,
   formatAiOcrHelperHint,
   formatAiUsageCostLine,
+  formatDecisionsTriageSummary,
+  normalizeLegalPdfPrefillPayload,
   buildPreparedDraftPreview,
 } from "./gmail_auth_presentation.js";

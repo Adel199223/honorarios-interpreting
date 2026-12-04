@@ -36,7 +36,7 @@ import {
   workspaceInputCopy, workspaceDraftSnapshot, workspaceDraftHasWork, workspaceDraftStorageKey,
   readWorkspaceDraft, writeWorkspaceDraft, createCameraPicker, createCameraThumbnailGrid,
   setBusy, runWithBusy, createActiveProgressController,
-  deriveGmailRecoveryBanner, formatAiStatusPresentation, formatAiOcrHelperHint, formatAiUsageCostLine, buildPreparedDraftPreview
+  deriveGmailRecoveryBanner, formatAiStatusPresentation, formatAiOcrHelperHint, formatAiUsageCostLine, formatDecisionsTriageSummary, normalizeLegalPdfPrefillPayload, buildPreparedDraftPreview
 } from "./review_guidance.js";
 
 const APP_BASE_PATH = (() => {
@@ -3009,13 +3009,7 @@ function renderAiRecovery(aiRecovery) {
   chip.className = `status-chip ${status === "ok" ? "ready" : status === "failed" ? "error" : "info"}`;
   const thinkingLevel = aiRecovery.thinking_level || "";
   const decisions = aiRecovery.decisions && typeof aiRecovery.decisions === "object" ? aiRecovery.decisions : null;
-  const decisionAnswers = decisions?.answers && typeof decisions.answers === "object" ? decisions.answers : {};
-  const decisionFlags = Array.isArray(decisions?.flags) ? decisions.flags : [];
-  const decisionParts = [];
-  if (decisionAnswers.work_type?.choice) decisionParts.push(`work=${decisionAnswers.work_type.choice}`);
-  if (typeof decisionAnswers.is_already_handled_police_fee_form?.noul === "number") decisionParts.push(`police_form=${decisionAnswers.is_already_handled_police_fee_form.noul.toFixed(2)}`);
-  if (typeof decisionAnswers.is_psp_pac_procedure?.noul === "number") decisionParts.push(`psp_pac=${decisionAnswers.is_psp_pac_procedure.noul.toFixed(2)}`);
-  if (typeof decisionAnswers.source_legibility?.score === "number") decisionParts.push(`legibility=${decisionAnswers.source_legibility.score.toFixed(2)}/2`);
+  const decisionsSummaryText = formatDecisionsTriageSummary(aiRecovery);
   const usageCostLine = formatAiUsageCostLine(aiRecovery);
   body.innerHTML = `
     <div class="source-evidence-list ai-recovery-list">
@@ -3031,7 +3025,7 @@ function renderAiRecovery(aiRecovery) {
       <div><span>Fields not found</span><code>${escapeHtml(missingFields.join(", ") || "none")}</code></div>
       <div><span>Warnings</span><code>${escapeHtml(warnings.join("; "))}</code></div>
       <div><span>Translation indicators</span><code>${escapeHtml(indicators.join("; "))}</code></div>
-      ${decisions ? `<div><span>Decisions API (${escapeHtml(decisions.model || "gemini-decision-1")})</span><code>${escapeHtml(`${decisions.status || "unknown"}${decisionParts.length ? ` · ${decisionParts.join(", ")}` : ""}${decisionFlags.length ? ` · flags: ${decisionFlags.map((flag) => flag.title || flag.code).join("; ")}` : ""}`)}</code></div>` : ""}
+      ${decisions ? `<div><span>Decisions API (${escapeHtml(decisions.model || "gemini-decision-1")})</span><code>${escapeHtml(decisionsSummaryText)}</code></div>` : ""}
     </div>
     ${rawText ? `<details class="ai-raw-text"><summary>Raw visible text</summary><pre>${escapeHtml(rawText)}</pre></details>` : ""}
   `;
@@ -8319,18 +8313,23 @@ function applyLegalPdfPrefillPayload(detail) {
     );
     if (!confirmed) return { applied: false, reason: "cancelled_by_user" };
   }
-  const caseNumber = String(detail.case_number || "").trim();
-  const paymentEntity = String(detail.payment_entity || "").trim();
-  const servicePlace = String(detail.service_place || "").trim();
-  const closingCity = String(detail.closing_city || "").trim();
-  const dateRole = String(detail.date_role || "").trim();
-  const serviceDate = dateRole === "service_date" ? String(detail.service_date || "").trim() : "";
-  const sourceFilename = String(detail.source_filename || "").trim();
+  const normalized = normalizeLegalPdfPrefillPayload(detail);
+  const {
+    caseNumber,
+    paymentEntity,
+    servicePlace,
+    closingCity,
+    serviceDate,
+    serviceDateSource,
+    sourceFilename,
+    translationReferenceMetadata,
+    alertMessage,
+  } = normalized;
 
   if ($("#case_number") && caseNumber) $("#case_number").value = caseNumber;
   if ($("#payment_entity") && paymentEntity) $("#payment_entity").value = paymentEntity;
   if ($("#service_place") && servicePlace) $("#service_place").value = servicePlace;
-  if ($("#service_date") && serviceDate) $("#service_date").value = serviceDate;
+  if ($("#service_date")) $("#service_date").value = serviceDate || "";
 
   const baseIntake = state.currentIntake && typeof state.currentIntake === "object"
     ? { ...state.currentIntake }
@@ -8341,7 +8340,13 @@ function applyLegalPdfPrefillPayload(detail) {
   if (closingCity) baseIntake.closing_city = closingCity;
   if (serviceDate) {
     baseIntake.service_date = serviceDate;
-    baseIntake.service_date_source = "legalpdf_translate_handoff_review";
+    baseIntake.service_date_source = serviceDateSource || "legalpdf_translate_handoff_review";
+  } else if (normalized.isTranslationReference) {
+    delete baseIntake.service_date;
+    delete baseIntake.service_date_source;
+  }
+  if (translationReferenceMetadata) {
+    baseIntake.translation_reference_metadata = translationReferenceMetadata;
   }
   if (sourceFilename) baseIntake.source_filename = sourceFilename;
   baseIntake.imported_from_legalpdf_translate = true;
@@ -8349,10 +8354,7 @@ function applyLegalPdfPrefillPayload(detail) {
   state.workspaceDraft.manualDirty = true;
   if (typeof showPanel === "function") showPanel("new-job");
   if (typeof markWorkflowStale === "function") markWorkflowStale();
-  showAlert(
-    "Imported candidate details from LegalPDF Translate — review required before preparing any PDF or draft.",
-    "recorded"
-  );
+  showAlert(alertMessage, "recorded");
   if (typeof reviewIntake === "function") {
     reviewIntake({ openDrawer: false }).catch(() => {});
   }

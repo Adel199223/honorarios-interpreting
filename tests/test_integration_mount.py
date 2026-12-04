@@ -317,6 +317,75 @@ class IntegrationMountReadinessTests(unittest.TestCase):
         self.assertNotIn("AI OCR (Gemini 4 Neon", html_text)
         self.assertIn("Gemini 3.8 Flash", html_text)
 
+    def test_cross_module_translation_reference_keeps_service_date_empty_and_surfaces_related_records(self):
+        import subprocess
+        from honorarios_app import services
+        from honorarios_app.runtime import SYNTHETIC_COURT_EMAIL
+
+        # 1) Pure JS helper keeps service_date strictly blank for translation_reference_only handoffs.
+        js_path = (ROOT / "honorarios_app" / "static" / "gmail_auth_presentation.js").resolve().as_uri()
+        probe = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                f"""
+                import {{ normalizeLegalPdfPrefillPayload }} from {json.dumps(js_path)};
+                const ref = normalizeLegalPdfPrefillPayload({{
+                  case_number: "601/26.0TSTXX",
+                  payment_entity: "Tribunal de Teste",
+                  date_role: "translation_reference_only",
+                  service_date: "2026-12-01",
+                  translation_date: "2026-12-01",
+                  document_language: "AR",
+                }});
+                const svc = normalizeLegalPdfPrefillPayload({{
+                  case_number: "601/26.0TSTXX",
+                  payment_entity: "Tribunal de Teste",
+                  date_role: "service_date",
+                  service_date: "2026-11-28",
+                }});
+                console.log(JSON.stringify({{ ref, svc }}));
+                """,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed = json.loads(probe.stdout)
+        self.assertEqual(parsed["ref"]["serviceDate"], "")
+        self.assertTrue(parsed["ref"]["isTranslationReference"])
+        self.assertEqual(parsed["ref"]["translationReferenceMetadata"]["translation_date"], "2026-12-01")
+        self.assertEqual(parsed["svc"]["serviceDate"], "2026-11-28")
+
+        # 2) Read-only related_case_records matches local Honorários history without changing review status.
+        existing = json.loads(self.paths.duplicate_index.read_text(encoding="utf-8"))
+        existing.append({
+            "case_number": "602/26.0TSTXX",
+            "service_date": "2026-10-05",
+            "status": "sent",
+            "payment_entity": "Tribunal Judicial de Teste",
+        })
+        self.paths.duplicate_index.write_text(json.dumps(existing), encoding="utf-8")
+        review = services.review_intake(
+            {
+                "case_number": "602/26.0TSTXX",
+                "service_date": "2026-11-15",
+                "payment_entity": "Tribunal Judicial de Teste",
+                "service_place": "Tribunal Judicial de Teste",
+                "service_place_phrase": "no Tribunal Judicial de Teste",
+                "claim_transport": False,
+                "addressee": "Exmo. Sr. Juiz de Direito\nTribunal Judicial de Teste",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+                "closing_city": "Example City",
+                "closing_date": "2026-12-04",
+            },
+            self.paths,
+        )
+        self.assertEqual(review["status"], "ready")
+        self.assertEqual(len(review["related_case_records"]), 1)
+        self.assertEqual(review["related_case_records"][0]["service_date"], "2026-10-05")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -135,6 +135,36 @@ export function formatAiOcrHelperHint(aiStatus) {
   return `When enabled, AI OCR (${engineLabel}) reads the source to suggest details. Check its suggestions before creating the PDF.`;
 }
 
+export function formatDecisionsTriageSummary(aiRecovery) {
+  const data = aiRecovery && typeof aiRecovery === "object" ? aiRecovery : null;
+  if (!data || !data.decisions || typeof data.decisions !== "object") return "";
+  const decisions = data.decisions;
+  const answers = decisions.answers && typeof decisions.answers === "object" ? decisions.answers : {};
+  const flags = Array.isArray(decisions.flags) ? decisions.flags : [];
+  const parts = [];
+  if (answers.work_type?.choice) parts.push(`work=${answers.work_type.choice}`);
+  if (answers.date_evidence_status?.choice) parts.push(`date=${answers.date_evidence_status.choice}`);
+  if (answers.service_entity_type?.choice) parts.push(`entity=${answers.service_entity_type.choice}`);
+  if (typeof answers.is_already_handled_police_fee_form?.noul === "number") {
+    parts.push(`police_form=${answers.is_already_handled_police_fee_form.noul.toFixed(2)}`);
+  }
+  if (typeof answers.is_psp_pac_procedure?.noul === "number") {
+    parts.push(`psp_pac=${answers.is_psp_pac_procedure.noul.toFixed(2)}`);
+  }
+  if (typeof answers.is_translation_payment_order?.noul === "number") {
+    parts.push(`translation_order=${answers.is_translation_payment_order.noul.toFixed(2)}`);
+  }
+  if (typeof answers.has_multiple_distinct_cases?.noul === "number") {
+    parts.push(`multi_case=${answers.has_multiple_distinct_cases.noul.toFixed(2)}`);
+  }
+  if (typeof answers.source_legibility?.score === "number") {
+    parts.push(`legibility=${answers.source_legibility.score.toFixed(2)}/2`);
+  }
+  const status = String(decisions.status || "unknown").trim();
+  const flagSummary = flags.length ? ` · flags: ${flags.map((flag) => flag.title || flag.code).join("; ")}` : "";
+  return `${status}${parts.length ? ` · ${parts.join(", ")}` : ""}${flagSummary}`;
+}
+
 export function formatAiUsageCostLine(aiRecovery) {
   const data = aiRecovery && typeof aiRecovery === "object" ? aiRecovery : null;
   if (!data) return "";
@@ -228,5 +258,56 @@ export function buildPreparedDraftPreview(prepared, targetsOverride = null) {
       ? `Prepared Gmail draft ready for ${items[0].recipient}`
       : `${items.length} prepared Gmail drafts ready`,
     items,
+  };
+}
+
+export function normalizeLegalPdfPrefillPayload(detail) {
+  const src = detail && typeof detail === "object" ? detail : {};
+  const caseNumber = String(src.case_number || "").trim();
+  const paymentEntity = String(src.payment_entity || src.court_name || "").trim();
+  const servicePlace = String(src.service_place || "").trim();
+  const closingCity = String(src.closing_city || src.city || "").trim();
+  const dateRole = String(src.date_role || "").trim();
+  const rawServiceDate = String(src.service_date || "").trim();
+  const translationDate = String(src.translation_date || "").trim();
+  const documentLanguage = String(src.document_language || src.target_lang || "").trim();
+  const sourceFilename = String(src.source_filename || "").trim();
+  const sourceModule = String(src.source_module || "translate").trim();
+  const recordId = src.record_id ?? null;
+
+  const isServiceDate = dateRole === "service_date" && Boolean(rawServiceDate);
+  const serviceDate = isServiceDate ? rawServiceDate : "";
+  const isTranslationReference = dateRole === "translation_reference_only";
+  const translationReferenceMetadata =
+    isTranslationReference || translationDate || documentLanguage || src.court_name || src.city || recordId !== null
+      ? {
+          source_module: sourceModule,
+          date_role: dateRole || (isServiceDate ? "service_date" : "reference_only"),
+          translation_date: translationDate,
+          document_language: documentLanguage,
+          court_name: String(src.court_name || paymentEntity || "").trim(),
+          city: String(src.city || closingCity || "").trim(),
+          record_id: recordId,
+        }
+      : null;
+
+  const alertMessage = isTranslationReference
+    ? translationDate
+      ? `Imported case reference from LegalPDF Translate (translation date ${translationDate} kept as reference only — confirm actual interpreting service date).`
+      : "Imported case reference from LegalPDF Translate — confirm actual interpreting service date before preparing any PDF or draft."
+    : "Imported candidate details from LegalPDF Translate — review required before preparing any PDF or draft.";
+
+  return {
+    caseNumber,
+    paymentEntity,
+    servicePlace,
+    closingCity,
+    dateRole,
+    serviceDate,
+    serviceDateSource: isServiceDate ? "legalpdf_translate_handoff_review" : "",
+    isTranslationReference,
+    sourceFilename,
+    translationReferenceMetadata,
+    alertMessage,
   };
 }
