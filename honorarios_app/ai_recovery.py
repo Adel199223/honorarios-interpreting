@@ -679,13 +679,13 @@ def pdf_text_layer_is_clean(text: str, *, unread_pdf_pages: bool = False) -> boo
     if unread_pdf_pages:
         return False
     cleaned = (text or "").strip()
-    if len(cleaned) < 120:
+    if len(cleaned) < 300:
         return False
     if "(cid:" in cleaned.lower():
         return False
     if cleaned.count("\ufffd") >= max(2, len(cleaned) // 50):
         return False
-    return sum(1 for ch in cleaned if ch.isalpha()) >= 60
+    return sum(1 for ch in cleaned if ch.isalpha()) >= 140
 
 
 def digital_pdf_locally_corroborated(

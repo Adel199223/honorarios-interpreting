@@ -1304,11 +1304,23 @@ class Phase2ChallengeSuiteTests(unittest.TestCase):
 
     def test_12_clean_digital_pdf_fast_path_post_ocr_decisions_and_retry_resilience(self):
         orig_client = ai.httpx.Client
+        sparse_stamp = (
+            'Assinatura eletrónica certificada\n'
+            'Tribunal Judicial da Comarca de Teste\n'
+            'Documento assinado digitalmente em 2026-06-01.\n'
+            'Certificado n.º 0000-TEST-0000'
+        )
+        self.assertLess(len(sparse_stamp), 300)
+        self.assertFalse(ai.pdf_text_layer_is_clean(sparse_stamp))
         clean_pdf_text = (
             'Tribunal Judicial da Comarca de Teste\nProcesso 507/26.0TSTXX\n'
             'Notificação de pagamento ao tradutor/intérprete; emissão em 2026-06-01.\n'
-            'Despacho detalhado com mais de cento e vinte caracteres para triagem de texto limpa sem OCR visual.'
+            'Despacho detalhado com texto integral selecionável para confirmação processual da prestação de serviços '
+            'de tradução escrita de peças processuais, com indicação expressa do valor apurado nos termos regulamentares '
+            'aplicáveis e sem qualquer convocatória de deslocação.'
         )
+        self.assertGreaterEqual(len(clean_pdf_text), 300)
+        self.assertTrue(ai.pdf_text_layer_is_clean(clean_pdf_text))
         seen_bodies: list[tuple[str, dict]] = []
         dec_attempt = {'count': 0}
 
