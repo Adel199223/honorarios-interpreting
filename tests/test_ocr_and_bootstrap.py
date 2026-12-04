@@ -417,6 +417,35 @@ class WireImageAndWindowsOcrResilienceTests(unittest.TestCase):
         self.assertEqual(out_bytes, raw_pdf)
         self.assertEqual(out_mime, "application/pdf")
 
+    def test_date_role_separation_and_entity_hierarchy(self):
+        from scripts.entity_rules import classify_foreground_judicial_entity
+        from scripts.source_parsing import service_date_evidence
+
+        ev_summons = service_date_evidence(
+            "Emitido em 2026-09-01. Certificação Citius em 2026-09-02.\n"
+            "Fica notificado na qualidade de intérprete para que compareça para o dia 2026-09-18.\n"
+            "Assinado em 2026-09-03.",
+            source_kind="notification_pdf",
+        )
+        self.assertEqual(ev_summons.value, "2026-09-18")
+        self.assertFalse(ev_summons.needs_confirmation)
+
+        ev_issue_only = service_date_evidence(
+            "Emitido em 2026-09-01. Assinado em 2026-09-03.",
+            source_kind="notification_pdf",
+        )
+        self.assertEqual(ev_issue_only.value, "")
+        self.assertTrue(ev_issue_only.needs_confirmation)
+
+        self.assertEqual(
+            classify_foreground_judicial_entity(
+                "MINISTÉRIO PÚBLICO\nComarca de Teste\nDIAP - 1ª Secção",
+                service_entity="DIAP de Teste",
+                ai_type="court",
+            ),
+            "ministerio_publico",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,19 @@ import {
   deriveGmailRecoveryBanner, formatAiStatusPresentation, formatAiUsageCostLine, buildPreparedDraftPreview
 } from "./review_guidance.js";
 
+const APP_BASE_PATH = (() => {
+  const raw = String(document.body?.dataset?.basePath || "").trim();
+  if (!raw || raw === "/") return "";
+  return "/" + raw.replace(/^\/+|\/+$/g, "");
+})();
+
+function withBasePath(url) {
+  const text = String(url || "");
+  if (!APP_BASE_PATH || !text.startsWith("/api/")) return text;
+  if (text.startsWith(`${APP_BASE_PATH}/`)) return text;
+  return `${APP_BASE_PATH}${text}`;
+}
+
 const state = {
   reference: null,
   currentIntake: null,
@@ -3132,7 +3145,7 @@ async function requestJson(url, options = {}) {
   }
   let response;
   try {
-    response = await fetch(url, {
+    response = await fetch(withBasePath(url), {
       headers: { "Content-Type": "application/json" },
       ...options,
     });
@@ -3275,7 +3288,8 @@ function renderCameraPicker(view) {
     document, root: dialog, container: $("#camera-picker-files"),
     onChoose: item => state.cameraPicker.select(item),
     fetchThumbnail: async (item, signal) => {
-      const response = await fetch(`/api/camera/thumbnail?name=${encodeURIComponent(item.name)}&fingerprint=${encodeURIComponent(item.fingerprint)}`, { signal });
+      const thumbUrl = `/api/camera/thumbnail?name=${encodeURIComponent(item.name)}&fingerprint=${encodeURIComponent(item.fingerprint)}`;
+      const response = await fetch(typeof withBasePath === "function" ? withBasePath(thumbUrl) : thumbUrl, { signal });
       if (!response.ok) {
         const error = new Error("Preview unavailable");
         try {
@@ -3308,7 +3322,7 @@ function initializeCameraPicker() {
   state.cameraPicker = createCameraPicker({
     requestJson,
     fetchFile: async (item) => {
-      const response = await fetch("/api/camera/file", { method: "POST", headers: { "Content-Type": "application/json" },
+      const response = await fetch(typeof withBasePath === "function" ? withBasePath("/api/camera/file") : "/api/camera/file", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: item.name, fingerprint: item.fingerprint }) });
       if (!response.ok) { const result = await response.json(); throw new Error(result.detail || "The phone photo could not be read."); }
       const blob = await response.blob();
@@ -3355,7 +3369,7 @@ function initializeCameraPicker() {
 function requestWorkflowUpload(url, form, captured) {
   if (state.workspaceDraft.runtimeChanged) throw new Error("The app workspace changed. Reload before continuing.");
   return awaitWorkflowResponse(async () => {
-    const response = await fetch(url, { method: "POST", body: form });
+    const response = await fetch(withBasePath(url), { method: "POST", body: form });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || data.message || `Upload failed: ${response.status}`);
     return data;

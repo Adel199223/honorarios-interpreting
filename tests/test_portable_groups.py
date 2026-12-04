@@ -27,7 +27,7 @@ EXPECTED = {
     'ui': ['test_workspace_draft.py', 'test_browser_iab_smoke.py', 'test_review_guidance.py', 'test_public_ui.py', 'test_claim_options_ui.py', 'test_email_routing_ui.py', 'test_camera_folder.py', 'test_camera_picker_ui.py', 'test_gmail_sent_sync_ui.py', 'test_ocr_and_bootstrap.py'],
     'package': ['test_dev_environment.py', 'test_installed_wheel.py', 'test_prepared_candidate.py',
                 'test_public_repo_gate.py', 'test_public_publication.py'],
-    'integration': ['test_public_adapter.py', 'test_local_backup.py', 'test_ocr_and_bootstrap.py'],
+    'integration': ['test_public_adapter.py', 'test_local_backup.py', 'test_ocr_and_bootstrap.py', 'test_integration_mount.py'],
 }
 
 

@@ -30,3 +30,15 @@ After the standalone workflow is stable in daily use, implement the main app's c
 Keep a read-only readiness probe available. The full caller sequence must continue to refuse a normal private runtime during synthetic acceptance. Profile import/apply/restore features remain explicit, backup-first operations and are not part of ordinary environment setup.
 
 Follow [development setup](development-environment.md), [validation](validation.md) and [current handoff](next-thread-handoff.md) for preparation results. The older roadmap documents implemented features and historical next-stage ideas; it does not authorize live operations or indicate that main-app integration has happened.
+
+## Shared vs. isolated component boundaries (pre-integration architecture)
+
+Verified via `tests/test_integration_mount.py` under both `mount_honorarios_subapp(host, prefix="/honorarios")` (`create_app(mount_prefix=...)`) and prefixed `build_honorarios_api_router` + `build_honorarios_ui_router` alongside a simulated host FastAPI server:
+
+| Layer | Candidate to share / unify later | Must remain isolated to Honorários |
+| --- | --- | --- |
+| **Web host & transport** | Shared FastAPI host process, `mount_honorarios_subapp(..., prefix="/honorarios")`, unified `/api/bootstrap` pattern, `build_identity`, OAuth redirect shell | Honorários loopback/origin CSRF middleware (`require_local_browser_origin`), `/honorarios/api/*` route namespace |
+| **OCR & local vision** | Gemini Interactions client pattern (`gemini-3.8-flash` `low`), Decisions API client, pixel-buffer `Windows.Media.Ocr` (`pt-PT`) fallback | `honorarios-source-foreground-scope-v7` prompt/schema, `digital_pdf_locally_corroborated`, literal email rejection, `DIAP`/`Tribunal` forensic rules |
+| **Frontend shell** | Base design tokens (`style.css`), `busy_ui.js`, `gmail_auth_presentation.js`, prefix-aware `base_path` + `withBasePath` pattern | Honorários guided review drawer, Camera picker workspace, `workspaceDraftStorageKey`, preflight/handoff checklist |
+| **Data & accounting** | Read-only personal-profile / directory import contract (`/api/integration/adapter-contract`) | `data/duplicate-index.json`, `data/gmail-draft-log.json`, `data/paper-submissions.local.json`, `config/photo-defaults.local.json`, PDF generator, travel/IVA/IRS fee rules |
+| **Gmail & safety gates** | Shared read-only OAuth/auth presentation diagnostics | Draft-only `users.drafts.create` / `users.drafts.get` enforcement (`send_allowed=false`), Manual Draft Handoff payload binding |

@@ -844,6 +844,138 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
                     paths=self.paths,
                 )
 
+    def test_inferred_unprinted_email_rejected_and_diap_classified_as_ministerio_publico(self):
+        rejected_payload = ai._normalize_ai_payload({
+            'raw_visible_text': 'Tribunal Judicial da Comarca de Teste\nProcuradoria da República - DIAP Secção de Teste\nProcesso 930/26.0TSTXX\nComparecer no dia 2026-10-15.',
+            'case_numbers': ['930/26.0TSTXX'],
+            'source_scope': 'clear',
+            'fields': {
+                'raw_case_number': '930/26.0TSTXX',
+                'case_number': '930/26.0TSTXX',
+                'service_entity': 'DIAP Secção de Teste',
+                'service_entity_type': 'court',
+                'court_email': 'teste.ministeriopublico@example.invalid',
+            },
+        })
+        self.assertTrue(rejected_payload.get('inferred_email_rejected'))
+        self.assertNotIn('court_email', rejected_payload['fields'])
+        self.assertEqual(rejected_payload['fields']['service_entity_type'], 'ministerio_publico')
+
+        printed_payload = ai._normalize_ai_payload({
+            'raw_visible_text': 'Tribunal Judicial - Juízo Local de Teste\nProcesso 931/26.0TSTXX\nEmail: teste.judicial@example.invalid\nAudiência do Ministério Público mencionada nos autos.',
+            'case_numbers': ['931/26.0TSTXX'],
+            'source_scope': 'clear',
+            'fields': {
+                'raw_case_number': '931/26.0TSTXX',
+                'case_number': '931/26.0TSTXX',
+                'service_entity': 'Juízo Local de Teste',
+                'service_entity_type': 'court',
+                'court_email': 'teste.judicial@example.invalid',
+            },
+        })
+        self.assertFalse(printed_payload.get('inferred_email_rejected', False))
+        self.assertEqual(printed_payload['fields']['court_email'], 'teste.judicial@example.invalid')
+        self.assertEqual(printed_payload['fields']['service_entity_type'], 'court')
+
+    def test_digital_pdf_locally_corroborated_bypasses_ai_only_when_safe(self):
+        clear_pdf_text = (
+            'Tribunal Judicial da Comarca de Teste\nJuízo de Competência Genérica de Teste\n'
+            'Processo Comum n.º 940/26.0TSTXX\n'
+            'Fica notificado na qualidade de intérprete para comparecer no dia 2026-10-20 neste tribunal.'
+        )
+        ok, reason = ai.digital_pdf_locally_corroborated(clear_pdf_text)
+        self.assertTrue(ok, reason)
+        self.assertFalse(ai.text_is_weak_for_pdf_ocr(clear_pdf_text))
+
+        res = ai.recover_source_with_ai(
+            filename='clear.pdf',
+            content_type='application/pdf',
+            content=b'%PDF-1.4\n%%EOF\n',
+            source_kind='notification_pdf',
+            deterministic_text=clear_pdf_text,
+            mode='auto',
+            config_path=self.config,
+        )
+        self.assertEqual(res['status'], 'skipped')
+        self.assertFalse(res['attempted'])
+        self.assertIn('corroborated locally', res['reason'])
+
+        for unsafe_name, bad_text in (
+            ('multi_case', clear_pdf_text + '\nApenso 941/26.0TSTXX.'),
+            ('mixed_translation', clear_pdf_text + '\nNúmero de palavras: 500 para tradução escrita.'),
+            ('cid_garbage', clear_pdf_text + ' (cid:12)(cid:15)'),
+            ('issue_date_only', 'Tribunal Judicial da Comarca de Teste\nProcesso 940/26.0TSTXX\nEmitido em 2026-10-01. Assinado em 2026-10-01.'),
+        ):
+            with self.subTest(unsafe_name=unsafe_name):
+                ok_bad, _ = ai.digital_pdf_locally_corroborated(bad_text)
+                self.assertFalse(ok_bad)
+                self.assertTrue(ai.text_is_weak_for_pdf_ocr(bad_text))
+
+    def test_high_res_retry_triggers_only_on_downscaled_photo_with_missing_case(self):
+        orig_client = ai.httpx.Client
+        big_buf = BytesIO()
+        Image.new('RGB', (3200, 1600), 'white').save(big_buf, format='JPEG')
+        big_bytes = big_buf.getvalue()
+
+        call_widths: list[int] = []
+
+        def hi_res_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
+                img_item = next(x for x in body['input'] if x.get('type') == 'image')
+                with Image.open(BytesIO(ai.base64.b64decode(img_item['data']))) as sent_img:
+                    call_widths.append(sent_img.size[0])
+                if len(call_widths) == 1:
+                    payload = {
+                        'raw_visible_text': 'Tribunal Judicial\nDocumento parcialmente legível',
+                        'case_numbers': [],
+                        'source_scope': 'clear',
+                        'fields': {'service_entity': 'Tribunal Judicial', 'service_entity_type': 'court'},
+                    }
+                else:
+                    payload = {
+                        'raw_visible_text': 'Tribunal Judicial\nProcesso 945/26.0TSTXX\nDocumento legível',
+                        'case_numbers': ['945/26.0TSTXX'],
+                        'source_scope': 'clear',
+                        'fields': {'raw_case_number': '945/26.0TSTXX', 'case_number': '945/26.0TSTXX', 'service_entity': 'Tribunal Judicial', 'service_entity_type': 'court'},
+                    }
+                return ai.httpx.Response(200, json={
+                    'id': f'v1_hires_{len(call_widths)}',
+                    'model': 'gemini-3.8-flash',
+                    'status': 'completed',
+                    'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': json.dumps(payload)}]}],
+                    'usage': {'total_input_tokens': 100, 'total_output_tokens': 25, 'total_tokens': 125},
+                })
+            return ai.httpx.Response(200, json={'answers': {}})
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(hi_res_handler), **kw)):
+            retried = ai.recover_source_with_ai(
+                filename='huge.jpg',
+                content_type='image/jpeg',
+                content=big_bytes,
+                source_kind='photo',
+                config_path=self.config,
+            )
+        self.assertEqual(call_widths, [2400, 3200])
+        self.assertEqual(retried['fields']['case_number'], '945/26.0TSTXX')
+        self.assertEqual(retried['attempts'][-1]['reason'], 'high_res_retry_after_downscale')
+        self.assertEqual(retried['api_usage']['usage']['total_tokens'], 250)
+
+        # Already small image must NOT run high-res retry even if case_numbers are empty.
+        call_widths.clear()
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(hi_res_handler), **kw)):
+            small_res = ai.recover_source_with_ai(
+                filename='small.png',
+                content_type='image/png',
+                content=self.image_bytes,
+                source_kind='photo',
+                config_path=self.config,
+            )
+        self.assertEqual(len(call_widths), 1)
+        self.assertEqual(len(small_res['attempts']), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

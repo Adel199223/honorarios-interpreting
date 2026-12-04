@@ -128,14 +128,48 @@ def _prefers_html_navigation(request: Request) -> bool:
     return accepted.get("text/html", 0) > 0 and accepted.get("text/html", 0) >= accepted.get("application/json", 0)
 
 
+def _normalize_mount_prefix(value: Any) -> str:
+    cleaned = str(value or "").strip().strip("/")
+    return f"/{cleaned}" if cleaned else ""
+
+
+def _effective_prefix(request: Request | None, configured_prefix: str = "") -> str:
+    if configured_prefix:
+        return configured_prefix
+    if request is not None:
+        return _normalize_mount_prefix(request.scope.get("root_path", ""))
+    return ""
+
+
+def _prefix_url(prefix: str, path: str) -> str:
+    clean_path = "/" + str(path or "").lstrip("/")
+    return f"{prefix}{clean_path}" if prefix else clean_path
+
+
+def _prefix_artifact_urls(value: Any, prefix: str) -> Any:
+    if not prefix:
+        return value
+    if isinstance(value, str):
+        if value.startswith("/api/artifacts/"):
+            return f"{prefix}{value}"
+        return value
+    if isinstance(value, list):
+        return [_prefix_artifact_urls(item, prefix) for item in value]
+    if isinstance(value, dict):
+        return {k: _prefix_artifact_urls(v, prefix) for k, v in value.items()}
+    return value
+
+
 def build_honorarios_api_router(
     paths: AppPaths,
     *,
     project_root: Path = PROJECT_ROOT,
     static_dir: Path | None = None,
+    mount_prefix: str = "",
 ) -> APIRouter:
     """Build a mountable FastAPI router for all Honorários /api endpoints."""
     resolved_static_dir = static_dir or (PACKAGE_DIR / "static")
+    configured_prefix = _normalize_mount_prefix(mount_prefix)
     router = APIRouter()
 
     @router.get("/api/health")
@@ -323,6 +357,7 @@ def build_honorarios_api_router(
     async def api_google_photos_oauth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
         browser = _prefers_html_navigation(request)
         headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        prefix = _effective_prefix(request, configured_prefix)
         try:
             callback_kwargs: dict[str, Any] = {"code": code, "state": state, "paths": paths}
             if error:
@@ -333,10 +368,10 @@ def build_honorarios_api_router(
             )
         except (IntakeError, OSError, ValueError) as exc:
             if browser:
-                return RedirectResponse("/google-photos/connection-error", status_code=303, headers=headers)
+                return RedirectResponse(_prefix_url(prefix, "/google-photos/connection-error"), status_code=303, headers=headers)
             raise HTTPException(status_code=400, detail=str(exc), headers=headers) from exc
         if browser:
-            return RedirectResponse("/google-photos/connected", status_code=303, headers=headers)
+            return RedirectResponse(_prefix_url(prefix, "/google-photos/connected"), status_code=303, headers=headers)
         return JSONResponse(result, headers=headers)
 
     @router.post("/api/google-photos/picker/session")
@@ -354,9 +389,10 @@ def build_honorarios_api_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/google-photos/picker/import")
-    async def api_google_photos_picker_import(payload: dict[str, Any]) -> dict[str, Any]:
+    async def api_google_photos_picker_import(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            return await run_in_threadpool(google_photos_import_selected, payload, paths)
+            res = await run_in_threadpool(google_photos_import_selected, payload, paths)
+            return _prefix_artifact_urls(res, _effective_prefix(request, configured_prefix))
         except (IntakeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -390,6 +426,7 @@ def build_honorarios_api_router(
     async def api_gmail_oauth_callback(request: Request, code: str = "", state: str = "", error: str = "") -> Response:
         browser = _prefers_html_navigation(request)
         headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        prefix = _effective_prefix(request, configured_prefix)
         try:
             result = await run_in_threadpool(
                 _resolve_web_dep("gmail_api_oauth_callback", gmail_api_oauth_callback),
@@ -400,10 +437,10 @@ def build_honorarios_api_router(
             )
         except (IntakeError, OSError, ValueError) as exc:
             if browser:
-                return RedirectResponse("/gmail/connection-error", status_code=303, headers=headers)
+                return RedirectResponse(_prefix_url(prefix, "/gmail/connection-error"), status_code=303, headers=headers)
             raise HTTPException(status_code=400, detail=str(exc), headers=headers) from exc
         if browser:
-            return RedirectResponse("/gmail/connected", status_code=303, headers=headers)
+            return RedirectResponse(_prefix_url(prefix, "/gmail/connected"), status_code=303, headers=headers)
         return JSONResponse(result, headers=headers)
 
     @router.get("/api/gmail/sent-sync/status")
@@ -768,6 +805,7 @@ def build_honorarios_api_router(
 
     @router.post("/api/sources/upload")
     async def api_source_upload(
+        request: Request,
         file: UploadFile = File(...),
         source_kind: str = Form(...),
         profile: str = Form(""),
@@ -778,7 +816,7 @@ def build_honorarios_api_router(
     ) -> dict[str, Any]:
         try:
             content = await _read_bounded_upload(file)
-            return await run_in_threadpool(
+            res = await run_in_threadpool(
                 _resolve_web_dep("recover_source_upload", recover_source_upload),
                 filename=file.filename or "source",
                 content_type=file.content_type or "",
@@ -790,22 +828,25 @@ def build_honorarios_api_router(
                 ai_recovery_mode=ai_recovery,
                 paths=paths,
             )
+            return _prefix_artifact_urls(res, _effective_prefix(request, configured_prefix))
         except (IntakeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/attachments/upload")
     async def api_attachment_upload(
+        request: Request,
         file: UploadFile = File(...),
     ) -> dict[str, Any]:
         try:
             content = await _read_bounded_upload(file)
-            return await run_in_threadpool(
+            res = await run_in_threadpool(
                 store_supporting_attachment_upload,
                 filename=file.filename or "supporting-attachment",
                 content_type=file.content_type or "",
                 content=content,
                 paths=paths,
             )
+            return _prefix_artifact_urls(res, _effective_prefix(request, configured_prefix))
         except (IntakeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -822,7 +863,7 @@ def build_honorarios_api_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/api/prepare")
-    async def api_prepare(payload: dict[str, Any]) -> Any:
+    async def api_prepare(request: Request, payload: dict[str, Any]) -> Any:
         intakes = payload.get("intakes")
         if intakes is None and isinstance(payload.get("intake"), dict):
             intakes = [payload["intake"]]
@@ -859,7 +900,7 @@ def build_honorarios_api_router(
                 correction_reason=correction_reason if correction_mode else "",
                 email_grouping=payload.get("email_grouping", "individual"),
             )
-            return await run_in_threadpool(
+            res = await run_in_threadpool(
                 prepare_intakes,
                 intakes,
                 paths,
@@ -870,6 +911,7 @@ def build_honorarios_api_router(
                 packet_mode=packet_mode,
                 email_grouping=payload.get("email_grouping", "individual"),
             )
+            return _prefix_artifact_urls(res, _effective_prefix(request, configured_prefix))
         except (IntakeError, OSError, ValueError) as exc:
             return JSONResponse(status_code=400, content={
                 "status": "blocked",

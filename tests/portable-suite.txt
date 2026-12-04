@@ -43,3 +43,4 @@ test_retained_draft_warnings.py
 test_confirmed_locations.py
 test_confirmed_location_integration.py
 test_ocr_and_bootstrap.py
+test_integration_mount.py

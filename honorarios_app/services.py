@@ -1623,7 +1623,7 @@ def merge_ai_recovery_into_intake(intake: dict[str, Any], ai_recovery: dict[str,
             continue
         existing_value = str(intake.get(key) or "").strip()
         if (key == "service_entity_type" and not explicit_profile and not existing_place
-                and value and existing_value == "court" and value in {"gnr", "psp", "police", "other"}):
+                and value and existing_value == "court" and value in {"gnr", "psp", "police", "other", "ministerio_publico"}):
             intake[key] = value
         elif value and not existing_value:
             intake[key] = value

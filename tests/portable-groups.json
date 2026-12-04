@@ -85,7 +85,8 @@
   "integration": [
     "test_public_adapter.py",
     "test_local_backup.py",
-    "test_ocr_and_bootstrap.py"
+    "test_ocr_and_bootstrap.py",
+    "test_integration_mount.py"
   ],
   "full": [
     "test_public_candidate_smoke.py",
@@ -132,6 +133,7 @@
     "test_retained_draft_warnings.py",
     "test_confirmed_locations.py",
     "test_confirmed_location_integration.py",
-    "test_ocr_and_bootstrap.py"
+    "test_ocr_and_bootstrap.py",
+    "test_integration_mount.py"
   ]
 }

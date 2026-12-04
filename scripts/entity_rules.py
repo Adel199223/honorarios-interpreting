@@ -61,11 +61,66 @@ def classify_entity_type(value: str) -> str:
         return "psp"
     if re.search(r"\bpolicia\b|police", normalized):
         return "police"
-    if re.search(r"ministerio publico|procurador|procuradora", normalized):
+    if re.search(
+        r"ministerio publico|\bdiap\b|departamento de investigacao e acao penal|"
+        r"servicos do ministerio publico|procurador(?:ia)?",
+        normalized,
+    ):
         return "ministerio_publico"
-    if re.search(r"\btribunal\b|comarca|juizo|juizo", normalized):
+    if re.search(r"\btribunal\b|comarca|juizo", normalized):
         return "court"
     return "other"
+
+
+def classify_foreground_judicial_entity(
+    raw_text: str,
+    *,
+    service_entity: str = "",
+    service_place: str = "",
+    ai_type: str = "",
+) -> str:
+    """Resolve MP/DIAP vs Tribunal Judicial/Juízo using foreground header context without overriding police."""
+    cleaned_ai = str(ai_type or "").strip().lower()
+    entity_norm = normalize_text(service_entity or "")
+    place_norm = normalize_text(service_place or "")
+    if cleaned_ai in {"gnr", "psp", "police"} or classify_entity_type(service_entity or "") in {"gnr", "psp", "police"}:
+        return cleaned_ai if cleaned_ai in ENTITY_TYPES else classify_entity_type(service_entity or "")
+
+    header_lines: list[str] = []
+    for line in str(raw_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        low_line = normalize_text(stripped)
+        if header_lines and re.match(
+            r"^(?:assunto|objeto|exmo\.?\s+senhor|auto\s+de\b|despacho\b|notificacao\b|mensagem original|original message)\b",
+            low_line,
+        ):
+            break
+        header_lines.append(stripped)
+        if len(header_lines) >= 15:
+            break
+    header_norm = normalize_text("\n".join(header_lines))
+
+    mp_re = re.compile(
+        r"ministerio publico|\bdiap\b|departamento de investigacao e acao penal|"
+        r"procuradoria(?: da republica| do juizo)?|servicos do ministerio publico"
+    )
+    judge_court_re = re.compile(
+        r"\bjuiz(?:a)? de direito\b|\bjuizo (?:local|central|de competencia generica|"
+        r"de instrucao criminal|do trabalho|de familia|civel|criminal)\b|\btribunal do trabalho\b"
+    )
+
+    if mp_re.search(entity_norm) or (mp_re.search(place_norm) and not judge_court_re.search(place_norm)):
+        return "ministerio_publico"
+    if mp_re.search(header_norm) and not judge_court_re.search(entity_norm):
+        return "ministerio_publico"
+    if judge_court_re.search(entity_norm) or judge_court_re.search(header_norm) or re.search(r"\btribunal\b|\bjuizo\b", header_norm):
+        if cleaned_ai in {"", "court", "ministerio_publico", "other"}:
+            return "court"
+    if cleaned_ai in ENTITY_TYPES:
+        return cleaned_ai
+    return classify_entity_type(service_entity or raw_text or "")
 
 
 def is_non_court_service_type(entity_type: str) -> bool:

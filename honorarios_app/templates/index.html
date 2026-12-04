@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>LegalPDF Honorários</title>
     <link rel="icon" href="data:,">
-    <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}">
+    <link rel="stylesheet" href="{{ base_path | default('') }}/static/style.css?v={{ asset_version }}">
   </head>
-  <body data-ui-variant="qt" data-interpretation-review-drawer="closed">
+  <body data-ui-variant="qt" data-interpretation-review-drawer="closed" data-base-path="{{ base_path | default('') }}">
     <div class="app-shell">
       <aside class="sidebar">
         <div class="sidebar-brand">
@@ -25,7 +25,7 @@
             <span>Recent Work</span>
             <span class="nav-meta">Drafts</span>
           </button>
-          <a class="nav-button workspace-reset-button" id="reset-workspace" href="/" role="button" onclick="window.honorariosResetWorkspace?.(event)">
+          <a class="nav-button workspace-reset-button" id="reset-workspace" href="{{ (base_path | default('')) ~ '/' }}" role="button" onclick="window.honorariosResetWorkspace?.(event)">
             <span>Reset workspace</span>
             <span class="nav-meta">Clear</span>
           </a>
@@ -68,7 +68,7 @@
               <summary class="ghost-button technical-actions-summary">Advanced</summary>
               <div class="technical-actions-content">
                 <button class="ghost-button" id="refresh-reference" type="button">Refresh app data</button>
-                <a class="ghost-button advanced-toolbar-link" href="/api/reference" target="_blank" rel="noreferrer">Open JSON reference</a>
+                <a class="ghost-button advanced-toolbar-link" href="{{ base_path | default('') }}/api/reference" target="_blank" rel="noreferrer">Open JSON reference</a>
                 <details class="app-status-details advanced-status-details">
                   <summary>
                     <span>App status</span>
@@ -1446,7 +1446,7 @@
       <div id="camera-picker-files" class="camera-picker-files" aria-label="Camera photos"></div>
       <div class="button-row"><button type="button" id="camera-picker-previous">Previous</button><button type="button" id="camera-picker-next">Next</button><button type="button" id="camera-picker-other">Choose another file</button></div>
     </dialog>
-    <script type="importmap">{"imports":{"/static/review_guidance.js":"/static/review_guidance.js?v={{ asset_version }}","/static/workspace_draft.js":"/static/workspace_draft.js?v={{ asset_version }}","/static/camera_picker.js":"/static/camera_picker.js?v={{ asset_version }}","/static/busy_ui.js":"/static/busy_ui.js?v={{ asset_version }}","/static/gmail_auth_presentation.js":"/static/gmail_auth_presentation.js?v={{ asset_version }}"}}</script>
-    <script type="module" src="/static/app.js?v={{ asset_version }}"></script>
+    <script type="importmap">{"imports":{"/static/review_guidance.js":"{{ base_path | default('') }}/static/review_guidance.js?v={{ asset_version }}","/static/workspace_draft.js":"{{ base_path | default('') }}/static/workspace_draft.js?v={{ asset_version }}","/static/camera_picker.js":"{{ base_path | default('') }}/static/camera_picker.js?v={{ asset_version }}","/static/busy_ui.js":"{{ base_path | default('') }}/static/busy_ui.js?v={{ asset_version }}","/static/gmail_auth_presentation.js":"{{ base_path | default('') }}/static/gmail_auth_presentation.js?v={{ asset_version }}"}}</script>
+    <script type="module" src="{{ base_path | default('') }}/static/app.js?v={{ asset_version }}"></script>
   </body>
 </html>

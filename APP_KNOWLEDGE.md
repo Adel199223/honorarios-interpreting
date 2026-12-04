@@ -1,5 +1,12 @@
 # LegalPDF Honorários app knowledge
 
+## Pre-integration hardening, inference guards, and prefixed mount readiness — 3 December 2026, completed locally
+
+Completed focused hardening on branch `feat/honorarios-pre-integration-hardening` above baseline checkpoint `1be7bab`:
+- **Unsafe inference elimination**: `honorarios_app/ai_recovery.py` (`_normalize_ai_payload`, `_prompt_for_source`) now rejects any AI `court_email` / `recipient_email` not literally present in visible source text (`inferred_email_rejected=True` + explicit warning) so `data/court-emails.json` directory routing remains authoritative. `scripts/entity_rules.py` adds `classify_foreground_judicial_entity` separating `Ministério Público` / `DIAP` / `Procuradoria` foreground headers (`ministerio_publico`) from `Tribunal Judicial` / `Juízo` (`court`) without overriding police agencies, and `scripts/source_parsing.py` (`APPOINTMENT_DATE_RE`) expands Portuguese summons phrasing while keeping issuance/certification/capture dates separate.
+- **OCR performance improvements**: Added 5-check `digital_pdf_locally_corroborated` text-first bypass gating (clean text length, no `(cid:`/`\ufffd` corruption, single normalized case number, unambiguous `service_date_evidence`, clean `interpreting` scope) and single bounded `was_downscaled` high-res retry (`4096px`, `gemini-3.8-flash` `low`, zero `gemini-4-neon` escalation) when primary downscaled photo OCR misses case numbers or scope. Comparative 39-document evaluation (`14 Dev` / `25 Held-Out`, baseline `1be7bab` vs hardened) measured `39/39` (`100%`) case extraction, `0` leaked unprinted emails, `0` critical false-ready states, and faster latency (`14.79s -> 11.54s` mean, `14.26s -> 11.00s` p50).
+- **Prefixed sub-app & router readiness**: Added `mount_prefix` / `base_path` support across `honorarios_app/router.py`, `honorarios_app/web.py` (`build_honorarios_ui_router`, `mount_honorarios_subapp`), `honorarios_app/templates/index.html`, and `honorarios_app/static/app.js` (`withBasePath`), plus `tests/test_integration_mount.py` verifying sub-app isolation alongside a simulated host app and full OAuth reconnect recovery.
+
 ## Post-upgrade real-world OCR validation and wire-normalization hardening — 2 December 2026, completed locally
 
 Validated the upgraded pipeline end-to-end across a representative 10-source real-world corpus (`Doc-1`..`Doc-8` camera photos/summonses + `Doc-9a`/`Doc-9b` multipage PDFs) in isolated synthetic runtimes plus today's live draft-only production run:

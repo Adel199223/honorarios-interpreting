@@ -29,7 +29,8 @@ OTHER_DATE_RE = re.compile(
     r"scheduled|appointment|captura|metadados|metadata|fotografia|photo)\b"
 )
 APPOINTMENT_DATE_RE = re.compile(
-    r"\b(?:agendad[oa]|marcad[oa]|designad[oa]|convocad[oa]|comparecer|scheduled|appointment)\b"
+    r"\b(?:agendad[oa]|marcad[oa]|designad[oa]|convocad[oa]|comparecer|compareca|"
+    r"tera lugar|no proximo dia|para o dia|scheduled|appointment)\b"
 )
 DOCUMENT_DATE_RE = re.compile(
     r"\b(?:emitid[oa]|emissao|expedid[oa]|assinad[oa]|enviad[oa]|"

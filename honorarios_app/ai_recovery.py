@@ -15,6 +15,9 @@ from typing import Any
 import httpx
 from PIL import Image, ImageOps
 
+from scripts.entity_rules import classify_entity_type, classify_foreground_judicial_entity
+from scripts.request_identity import normalize_case_number
+from scripts.source_classification import classify_source_work
 from scripts.source_parsing import service_date_evidence
 from scripts.state_store import atomic_write_json
 from .ai_pricing import PRICING_SNAPSHOT_ID, estimate_usage_cost
@@ -671,13 +674,35 @@ def test_ai_connection(config_path: Path = DEFAULT_AI_CONFIG) -> dict[str, Any]:
         }
 
 
-def text_is_weak_for_pdf_ocr(text: str) -> bool:
+def digital_pdf_locally_corroborated(
+    text: str,
+    *,
+    unread_pdf_pages: bool = False,
+) -> tuple[bool, str]:
+    """Verify whether a text-layer digital PDF can safely bypass cloud AI."""
+    if unread_pdf_pages:
+        return False, "unread_pdf_pages"
     cleaned = (text or "").strip()
     if len(cleaned) < 80:
-        return True
-    has_case = bool(CASE_NUMBER_RE.search(cleaned))
+        return False, "short_or_empty_text"
+    if "(cid:" in cleaned.lower():
+        return False, "cid_font_encoding_garbage"
+    if cleaned.count("\ufffd") >= max(2, len(cleaned) // 50):
+        return False, "replacement_char_corruption"
+    cases = {normalize_case_number(item) for item in CASE_NUMBER_RE.findall(cleaned)}
+    if len(cases) != 1:
+        return False, "missing_or_multiple_cases"
     evidence = service_date_evidence(cleaned, source_kind="notification_pdf")
-    return not (has_case and evidence.candidates) or evidence.needs_confirmation
+    if not evidence.value or evidence.needs_confirmation:
+        return False, "missing_or_unconfirmed_date"
+    if classify_source_work({"source_text": cleaned}) != "interpreting":
+        return False, "mixed_or_translation_scope"
+    return True, "corroborated"
+
+
+def text_is_weak_for_pdf_ocr(text: str) -> bool:
+    corroborated, _reason = digital_pdf_locally_corroborated(text)
+    return not corroborated
 
 
 def should_attempt_ai_recovery(source_kind: str, mode: str, extracted_text: str, *, unread_pdf_pages: bool = False) -> bool:
@@ -719,7 +744,7 @@ def _json_from_model_text(text: str) -> dict[str, Any]:
     return data
 
 
-def _normalize_ai_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def _normalize_ai_payload(payload: dict[str, Any], *, deterministic_text: str = "") -> dict[str, Any]:
     fields = payload.get("fields")
     if not isinstance(fields, dict):
         fields = {}
@@ -735,6 +760,28 @@ def _normalize_ai_payload(payload: dict[str, Any]) -> dict[str, Any]:
         for key, value in fields.items()
         if value not in (None, "", [])
     }
+    inferred_email_rejected = False
+    combined_literal_text = "\n".join(part for part in (raw_text, deterministic_text) if part).strip()
+    literal_emails = {item.lower() for item in EMAIL_RE.findall(combined_literal_text)}
+    for email_key in ("court_email", "recipient_email"):
+        candidate_email = str(normalized_fields.get(email_key) or "").strip()
+        if not candidate_email:
+            continue
+        if candidate_email.lower() not in literal_emails:
+            normalized_fields.pop(email_key, None)
+            inferred_email_rejected = True
+    resolved_entity_type = classify_foreground_judicial_entity(
+        combined_literal_text,
+        service_entity=str(normalized_fields.get("service_entity") or ""),
+        service_place=str(normalized_fields.get("service_place") or ""),
+        ai_type=str(normalized_fields.get("service_entity_type") or ""),
+    )
+    if resolved_entity_type and (
+        normalized_fields.get("service_entity")
+        or normalized_fields.get("service_place")
+        or normalized_fields.get("service_entity_type")
+    ):
+        normalized_fields["service_entity_type"] = resolved_entity_type
     case_numbers = [item.strip() for item in payload.get('case_numbers', []) if isinstance(item, str) and item.strip()] if isinstance(payload.get('case_numbers'), list) else []
     if len(case_numbers) > 1:
         normalized_fields.pop('case_number', None)
@@ -747,7 +794,13 @@ def _normalize_ai_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "fields": normalized_fields,
         "translation_indicators": [str(item) for item in indicators if str(item).strip()],
         "warnings": [str(item) for item in warnings if str(item).strip()],
+        **({"inferred_email_rejected": True} if inferred_email_rejected else {}),
     }
+    if inferred_email_rejected:
+        result["warnings"].append(
+            "AI returned a court_email not literally printed in the visible source text; "
+            "it was discarded so authoritative court directory routing applies separately."
+        )
     if source_scope_requires_review(raw_text, result):
         result['source_scope'] = 'uncertain'
         normalized_fields.pop('case_number', None)
@@ -807,8 +860,12 @@ def _prompt_for_source(source_kind: str, deterministic_text: str, source_metadat
         "Entity/place roles: distinguish the paying authority/header from where interpreting actually happened. "
         "Use the actual host building and locality; never replace an unfamiliar city with a familiar example. "
         "A labour court in Faro is not the labour court in Beja. "
-        "Return court_email only for a clearly identified court recipient; leave it empty for absent, conflicting "
-        "or multiple possible recipients. Do not guess a recipient from context.\n\n"
+        "Return court_email only when an email address containing '@' is literally printed and legible "
+        "on the foreground document; otherwise return ''. Do not infer or guess an email from court, "
+        "city, or district names (directory routing runs separately).\n\n"
+        "Judicial hierarchy: classify issuing Ministério Público, Procuradoria, Serviços do Ministério Público, "
+        "or DIAP (Departamento de Investigação e Ação Penal) headers as service_entity_type='ministerio_publico'. "
+        "Classify issuing Tribunal Judicial or Juízo headers without an issuing MP/DIAP header as 'court'.\n\n"
         "A police command or station header identifies the issuing/service entity, not the paying authority. "
         "Extract each role independently: fill service_entity and service_entity_type whenever that agency is identifiable, "
         "even when the physical host is cropped, missing or uncertain. A partial agency name corroborated by its visible "
@@ -1006,40 +1063,53 @@ def safe_decisions_usage_metadata(value: Any) -> dict[str, Any]:
 
 
 _WIRE_IMAGE_MAX_EDGE = 2400
+_WIRE_IMAGE_HIGH_RES_EDGE = 4096
 _WIRE_IMAGE_MAX_BYTES = 1_500_000
 
 
-def _prepare_wire_image_bytes(content: bytes, mime: str) -> tuple[bytes, str]:
+def _prepare_wire_image_with_meta(
+    content: bytes,
+    mime: str,
+    *,
+    max_edge: int = _WIRE_IMAGE_MAX_EDGE,
+    quality: int = 88,
+) -> tuple[bytes, str, bool]:
     """Normalize EXIF orientation and bound huge camera uploads without mutating stored originals."""
     if not content:
-        return content, mime
+        return content, mime, False
     prev_max_pixels = Image.MAX_IMAGE_PIXELS
     try:
         Image.MAX_IMAGE_PIXELS = 250_000_000
         with Image.open(BytesIO(content)) as opened:
             exif_orient = int(opened.getexif().get(274, 1) or 1)
             width, height = opened.size
-            oversized_dim = max(width, height) > _WIRE_IMAGE_MAX_EDGE
+            oversized_dim = max(width, height) > max_edge
             oversized_bytes = len(content) > _WIRE_IMAGE_MAX_BYTES
             if exif_orient == 1 and not oversized_dim and not oversized_bytes:
-                return content, mime
+                return content, mime, False
             work = ImageOps.exif_transpose(opened) if exif_orient != 1 else opened.copy()
             w2, h2 = work.size
-            if max(w2, h2) > _WIRE_IMAGE_MAX_EDGE:
-                scale = _WIRE_IMAGE_MAX_EDGE / float(max(w2, h2))
+            downscaled = max(w2, h2) > max_edge
+            if downscaled:
+                scale = max_edge / float(max(w2, h2))
                 work = work.resize((max(1, int(w2 * scale)), max(1, int(h2 * scale))), Image.Resampling.LANCZOS)
             if work.mode != "RGB":
                 work = work.convert("RGB")
             buf = BytesIO()
-            work.save(buf, format="JPEG", quality=88, optimize=True)
+            work.save(buf, format="JPEG", quality=quality, optimize=True)
             normalized = buf.getvalue()
             if normalized:
-                return normalized, "image/jpeg"
+                return normalized, "image/jpeg", downscaled
     except Exception:  # noqa: BLE001
-        return content, mime
+        return content, mime, False
     finally:
         Image.MAX_IMAGE_PIXELS = prev_max_pixels
-    return content, mime
+    return content, mime, False
+
+
+def _prepare_wire_image_bytes(content: bytes, mime: str) -> tuple[bytes, str]:
+    wire_bytes, wire_mime, _downscaled = _prepare_wire_image_with_meta(content, mime)
+    return wire_bytes, wire_mime
 
 
 def _content_item_for_source(content: bytes, source_kind: str, filename: str, content_type: str) -> dict[str, Any]:
@@ -1096,6 +1166,31 @@ def _content_items_for_source(
     return [_content_item_for_source(content, source_kind, filename, content_type)]
 
 
+def _gemini_photo_source_item(
+    content: bytes,
+    filename: str,
+    content_type: str,
+    *,
+    media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION,
+    max_edge: int = _WIRE_IMAGE_MAX_EDGE,
+    quality: int = 88,
+) -> tuple[list[dict[str, Any]], bool]:
+    resolution = media_resolution if media_resolution in {"low", "medium", "high", "ultra_high"} else DEFAULT_GEMINI_MEDIA_RESOLUTION
+    mime = _openai_image_mime_type(content, filename, content_type)
+    wire_bytes, wire_mime, was_downscaled = _prepare_wire_image_with_meta(
+        content,
+        mime,
+        max_edge=max_edge,
+        quality=quality,
+    )
+    return [{
+        "type": "image",
+        "data": base64.b64encode(wire_bytes).decode("ascii"),
+        "mime_type": wire_mime,
+        "resolution": resolution,
+    }], was_downscaled
+
+
 def _gemini_content_items_for_source(
     content: bytes,
     source_kind: str,
@@ -1104,6 +1199,8 @@ def _gemini_content_items_for_source(
     rendered_page_images: list[str] | None = None,
     *,
     media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION,
+    wire_max_edge: int = _WIRE_IMAGE_MAX_EDGE,
+    wire_quality: int = 88,
 ) -> list[dict[str, Any]]:
     resolution = media_resolution if media_resolution in {"low", "medium", "high", "ultra_high"} else DEFAULT_GEMINI_MEDIA_RESOLUTION
     if source_kind == "notification_pdf":
@@ -1123,14 +1220,55 @@ def _gemini_content_items_for_source(
             "data": base64.b64encode(content).decode("ascii"),
             "mime_type": "application/pdf",
         }]
-    mime = _openai_image_mime_type(content, filename, content_type)
-    wire_bytes, wire_mime = _prepare_wire_image_bytes(content, mime)
-    return [{
-        "type": "image",
-        "data": base64.b64encode(wire_bytes).decode("ascii"),
-        "mime_type": wire_mime,
-        "resolution": resolution,
-    }]
+    items, _downscaled = _gemini_photo_source_item(
+        content,
+        filename,
+        content_type,
+        media_resolution=resolution,
+        max_edge=wire_max_edge,
+        quality=wire_quality,
+    )
+    return items
+
+
+def _merge_api_usage_metadata(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    if not extra:
+        return base
+    if not base:
+        return extra
+    merged = json.loads(json.dumps(base))
+    merged["elapsed_ms"] = (base.get("elapsed_ms") or 0) + (extra.get("elapsed_ms") or 0)
+    b_usage = base.get("usage") or {}
+    e_usage = extra.get("usage") or {}
+    m_usage = merged.setdefault("usage", {})
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        b_val = b_usage.get(key)
+        e_val = e_usage.get(key)
+        if b_val is not None or e_val is not None:
+            m_usage[key] = (b_val or 0) + (e_val or 0)
+    b_in = b_usage.get("input_tokens_details") or {}
+    e_in = e_usage.get("input_tokens_details") or {}
+    m_in = m_usage.setdefault("input_tokens_details", {})
+    for key in ("cached_tokens", "cache_write_tokens"):
+        if b_in.get(key) is not None or e_in.get(key) is not None:
+            m_in[key] = (b_in.get(key) or 0) + (e_in.get(key) or 0)
+    b_out = b_usage.get("output_tokens_details") or {}
+    e_out = e_usage.get("output_tokens_details") or {}
+    m_out = m_usage.setdefault("output_tokens_details", {})
+    if b_out.get("reasoning_tokens") is not None or e_out.get("reasoning_tokens") is not None:
+        m_out["reasoning_tokens"] = (b_out.get("reasoning_tokens") or 0) + (e_out.get("reasoning_tokens") or 0)
+    return merged
+
+
+def _extraction_quality_score(payload: dict[str, Any]) -> tuple[int, int, int, int]:
+    fields = payload.get("fields") or {}
+    cases = payload.get("case_numbers") or []
+    return (
+        len(cases),
+        1 if payload.get("source_scope") == "clear" else 0,
+        1 if fields.get("case_number") else 0,
+        len(str(payload.get("raw_visible_text") or "").strip()),
+    )
 
 
 def _extract_gemini_interaction_text(data: dict[str, Any]) -> str:
@@ -1557,6 +1695,7 @@ def _single_gemini_interaction_attempt(
     prompt: str,
     context_text: str,
     source_items: list[dict[str, Any]],
+    deterministic_text: str = "",
 ) -> tuple[dict[str, Any] | None, dict[str, Any], Exception | None, bool, bool]:
     """Run one Gemini Interactions call; returns (normalized_payload, usage_meta, exc, recitation_blocked, fatal_stop)."""
     started_at = datetime.now(timezone.utc).isoformat()
@@ -1610,7 +1749,7 @@ def _single_gemini_interaction_attempt(
         if (data or {}).get("status", "completed") != "completed":
             raise ValueError("Incomplete provider extraction.")
         text = _extract_gemini_interaction_text(data or {})
-        normalized = _normalize_ai_payload(_json_from_model_text(text))
+        normalized = _normalize_ai_payload(_json_from_model_text(text), deterministic_text=deterministic_text)
         return normalized, usage_metadata, None, False, False
     except Exception as exc:  # noqa: BLE001
         return None, usage_metadata, exc, _is_gemini_recitation_error(exc), _is_fatal_ai_stop_error(exc)
@@ -1648,14 +1787,23 @@ def _recover_with_gemini_interactions(
 
     prompt = _prompt_for_source(source_kind, deterministic_text, source_metadata)
     context_text = _source_context(deterministic_text, source_metadata)
-    source_items = _gemini_content_items_for_source(
-        content,
-        source_kind,
-        filename,
-        content_type,
-        rendered_page_images,
-        media_resolution=config.media_resolution,
-    )
+    if source_kind == "photo":
+        source_items, was_downscaled = _gemini_photo_source_item(
+            content,
+            filename,
+            content_type,
+            media_resolution=config.media_resolution,
+        )
+    else:
+        was_downscaled = False
+        source_items = _gemini_content_items_for_source(
+            content,
+            source_kind,
+            filename,
+            content_type,
+            rendered_page_images,
+            media_resolution=config.media_resolution,
+        )
 
     candidate_specs: list[tuple[str, str]] = [(config.model, config.thinking_level)]
     for fb_model in GEMINI_FALLBACK_MODELS:
@@ -1681,6 +1829,7 @@ def _recover_with_gemini_interactions(
             prompt=prompt,
             context_text=context_text,
             source_items=source_items,
+            deterministic_text=deterministic_text,
         )
         usage_metadata = usage_meta
         active_model = attempt_model
@@ -1766,6 +1915,46 @@ def _recover_with_gemini_interactions(
         }
 
     assert normalized is not None
+    if (
+        source_kind == "photo"
+        and was_downscaled
+        and normalized.get("raw_visible_text")
+        and (
+            (not normalized.get("case_numbers") and not (normalized.get("fields") or {}).get("case_number"))
+            or normalized.get("source_scope") == "uncertain"
+        )
+    ):
+        hi_items, _ = _gemini_photo_source_item(
+            content,
+            filename,
+            content_type,
+            media_resolution="high",
+            max_edge=_WIRE_IMAGE_HIGH_RES_EDGE,
+            quality=94,
+        )
+        hi_norm, hi_usage, hi_exc, _hi_rec, _hi_fatal = _single_gemini_interaction_attempt(
+            api_key=api_key,
+            model=active_model,
+            thinking_level=active_thinking,
+            timeout_seconds=config.timeout_seconds,
+            prompt=prompt,
+            context_text=context_text,
+            source_items=hi_items,
+            deterministic_text=deterministic_text,
+        )
+        usage_metadata = _merge_api_usage_metadata(usage_metadata, hi_usage)
+        hi_ok = hi_exc is None and hi_norm is not None and bool(hi_norm.get("raw_visible_text"))
+        attempts.append({
+            "provider": "gemini",
+            "model": active_model,
+            "thinking_level": active_thinking,
+            "status": "ok" if hi_ok else "failed",
+            "reason": "high_res_retry_after_downscale",
+            "elapsed_ms": hi_usage.get("elapsed_ms", 0),
+        })
+        if hi_ok and _extraction_quality_score(hi_norm) > _extraction_quality_score(normalized):
+            normalized = hi_norm
+
     decisions: dict[str, Any] | None = None
     decisions_usage: dict[str, Any] | None = None
     if config.decisions_enabled:
@@ -1950,7 +2139,7 @@ def _recover_with_openai(
         if getattr(response, "status", "completed") != "completed":
             raise ValueError("Incomplete provider extraction.")
         text = _extract_output_text(response)
-        normalized = _normalize_ai_payload(_json_from_model_text(text))
+        normalized = _normalize_ai_payload(_json_from_model_text(text), deterministic_text=deterministic_text)
     except Exception as exc:  # noqa: BLE001
         return {
             "status": "failed",
@@ -2015,11 +2204,19 @@ def recover_source_with_ai(
     config = resolve_ai_config(config_path)
     if not should_attempt_ai_recovery(source_kind, mode, deterministic_text,
                                      unread_pdf_pages=bool((source_metadata or {}).get("pdf_pages_without_useful_text"))):
+        skip_reason = "AI recovery not needed for this source."
+        if source_kind == "notification_pdf" and (mode or "auto").strip().lower() == "auto":
+            corroborated, _corr_code = digital_pdf_locally_corroborated(
+                deterministic_text,
+                unread_pdf_pages=bool((source_metadata or {}).get("pdf_pages_without_useful_text")),
+            )
+            if corroborated:
+                skip_reason = "Digital PDF fields were extracted and corroborated locally; cloud AI bypassed."
         return {
             "status": "skipped",
             "attempted": False,
             "configured": bool(config.configured and config.package_available),
-            "reason": "AI recovery not needed for this source.",
+            "reason": skip_reason,
             "provider": config.provider,
             "model": config.model,
             **({"thinking_level": config.thinking_level} if config.thinking_level else {}),

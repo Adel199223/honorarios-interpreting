@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -22,7 +22,7 @@ from .camera_folder import (
     read_camera_file,
     read_camera_thumbnail,
 )
-from .router import build_honorarios_api_router, redacted_public_gate
+from .router import _normalize_mount_prefix, build_honorarios_api_router, redacted_public_gate
 from .runtime import create_synthetic_runtime, runtime_path_overrides
 from .services import (
     AppPaths,
@@ -67,7 +67,7 @@ def static_asset_version() -> str:
     return compute_static_asset_version(PACKAGE_DIR / "static")
 
 
-def _oauth_result_html(*, title: str, heading: str, message: str) -> HTMLResponse:
+def _oauth_result_html(*, title: str, heading: str, message: str, return_href: str = "/") -> HTMLResponse:
     body = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} · Honorários</title>
@@ -75,7 +75,7 @@ def _oauth_result_html(*, title: str, heading: str, message: str) -> HTMLRespons
 main{{max-width:620px;margin:auto;background:white;padding:36px;border-radius:18px;border:1px solid #d8e2db}}
 h1{{font-size:28px;line-height:1.2}}a{{display:inline-block;margin-top:16px;padding:12px 20px;border-radius:8px;background:#18584c;color:white;text-decoration:none}}
 p{{margin:20px 0}}</style></head><body><main><h1>{heading}</h1><p>{message}</p>
-<a href="/">Return to Honorários</a><p>You may close this tab after returning to the app.</p></main></body></html>"""
+<a href="{return_href}">Return to Honorários</a><p>You may close this tab after returning to the app.</p></main></body></html>"""
     return HTMLResponse(body, headers={
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
@@ -83,14 +83,59 @@ p{{margin:20px 0}}</style></head><body><main><h1>{heading}</h1><p>{message}</p>
     })
 
 
-def create_app(**path_overrides: Any) -> FastAPI:
+def _request_base_path(request: Request, mount_prefix: str = "") -> str:
+    return _normalize_mount_prefix(mount_prefix) or _normalize_mount_prefix(request.scope.get("root_path", ""))
+
+
+def build_honorarios_ui_router(*, mount_prefix: str = "") -> APIRouter:
+    """Build prefix-aware HTML page and OAuth callback landing routes."""
+    ui_router = APIRouter()
+    templates = Jinja2Templates(directory=str(PACKAGE_DIR / "templates"))
+
+    @ui_router.get("/", response_class=HTMLResponse)
+    async def index(request: Request) -> HTMLResponse:
+        base_path = _request_base_path(request, mount_prefix)
+        return templates.TemplateResponse(request, "index.html", {"asset_version": static_asset_version(), "base_path": base_path})
+
+    @ui_router.get("/google-photos/connected", response_class=HTMLResponse)
+    @ui_router.get("/google-photos/connection-error", response_class=HTMLResponse)
+    async def google_photos_connection_result(request: Request) -> HTMLResponse:
+        base_path = _request_base_path(request, mount_prefix)
+        connected = request.url.path.endswith("/google-photos/connected")
+        heading = "Google Photos connected" if connected else "Google Photos connection needs another try"
+        message = (
+            "Your Google Photos authorization is saved. Return to Honorários and choose a photo with Google Photos."
+            if connected else
+            "The connection could not be completed. Return to Honorários and select Connect Google Photos again. You can also upload an original photo from your computer."
+        )
+        return _oauth_result_html(title=heading, heading=heading, message=message, return_href=f"{base_path}/" if base_path else "/")
+
+    @ui_router.get("/gmail/connected", response_class=HTMLResponse)
+    @ui_router.get("/gmail/connection-error", response_class=HTMLResponse)
+    async def gmail_connection_result(request: Request) -> HTMLResponse:
+        base_path = _request_base_path(request, mount_prefix)
+        connected = request.url.path.endswith("/gmail/connected")
+        heading = "Gmail connected" if connected else "Gmail connection needs another try"
+        message = (
+            "Your draft-only Gmail authorization is saved. Return to Honorários to verify connection status or create reviewed drafts."
+            if connected else
+            "The Gmail connection could not be completed. Your existing connection and reviewed PDFs are unchanged. Return to Honorários and retry, or use Manual Draft Handoff."
+        )
+        return _oauth_result_html(title=heading, heading=heading, message=message, return_href=f"{base_path}/" if base_path else "/")
+
+    return ui_router
+
+
+def create_app(*, mount_prefix: str = "", **path_overrides: Any) -> FastAPI:
     paths = build_paths(**path_overrides)
+    normalized_prefix = _normalize_mount_prefix(mount_prefix)
     app = FastAPI(
         title="Honorários Interpreting",
         version="0.1.0",
         description="Local-first app for interpretation honorários PDFs and Gmail draft payloads.",
     )
     app.state.paths = paths
+    app.state.mount_prefix = normalized_prefix
 
     @app.middleware("http")
     async def require_local_browser_origin(request: Request, call_next):
@@ -98,7 +143,7 @@ def create_app(**path_overrides: Any) -> FastAPI:
         target = _browser_origin(f"{request.scope.get('scheme', 'http')}://{hosts[0]}") if len(hosts) == 1 else None
         if target is None or target[1] not in {"localhost", "127.0.0.1", "::1"}:
             return JSONResponse(status_code=400, content={"detail": "This app accepts only a local loopback Host."})
-        if request.method not in {"GET", "HEAD", "OPTIONS"} or request.url.path == "/api/camera/thumbnail":
+        if request.method not in {"GET", "HEAD", "OPTIONS"} or request.url.path.endswith("/api/camera/thumbnail"):
             origins = request.headers.getlist("origin")
             if origins:
                 if len(origins) != 1 or _browser_origin(origins[0]) != target:
@@ -107,45 +152,27 @@ def create_app(**path_overrides: Any) -> FastAPI:
                 return JSONResponse(status_code=403, content={"detail": "Cross-site requests cannot change local app data."})
         return await call_next(request)
 
-    templates = Jinja2Templates(directory=str(PACKAGE_DIR / "templates"))
     app.mount("/static", StaticFiles(directory=str(PACKAGE_DIR / "static")), name="static")
-
-    @app.get("/", response_class=HTMLResponse)
-    async def index(request: Request) -> HTMLResponse:
-        return templates.TemplateResponse(request, "index.html", {"asset_version": static_asset_version()})
-
-    @app.get("/google-photos/connected", response_class=HTMLResponse)
-    @app.get("/google-photos/connection-error", response_class=HTMLResponse)
-    async def google_photos_connection_result(request: Request) -> HTMLResponse:
-        connected = request.url.path == "/google-photos/connected"
-        heading = "Google Photos connected" if connected else "Google Photos connection needs another try"
-        message = (
-            "Your Google Photos authorization is saved. Return to Honorários and choose a photo with Google Photos."
-            if connected else
-            "The connection could not be completed. Return to Honorários and select Connect Google Photos again. You can also upload an original photo from your computer."
-        )
-        return _oauth_result_html(title=heading, heading=heading, message=message)
-
-    @app.get("/gmail/connected", response_class=HTMLResponse)
-    @app.get("/gmail/connection-error", response_class=HTMLResponse)
-    async def gmail_connection_result(request: Request) -> HTMLResponse:
-        connected = request.url.path == "/gmail/connected"
-        heading = "Gmail connected" if connected else "Gmail connection needs another try"
-        message = (
-            "Your draft-only Gmail authorization is saved. Return to Honorários to verify connection status or create reviewed drafts."
-            if connected else
-            "The Gmail connection could not be completed. Your existing connection and reviewed PDFs are unchanged. Return to Honorários and retry, or use Manual Draft Handoff."
-        )
-        return _oauth_result_html(title=heading, heading=heading, message=message)
-
+    app.include_router(build_honorarios_ui_router(mount_prefix=normalized_prefix))
     app.include_router(
         build_honorarios_api_router(
             paths,
             project_root=PROJECT_ROOT,
             static_dir=PACKAGE_DIR / "static",
+            mount_prefix=normalized_prefix,
         )
     )
     return app
+
+
+def mount_honorarios_subapp(host_app: FastAPI, *, prefix: str = "/honorarios", **path_overrides: Any) -> FastAPI:
+    """Mount LegalPDF Honorários safely under a prefix on a shared FastAPI host."""
+    normalized_prefix = _normalize_mount_prefix(prefix)
+    if not normalized_prefix:
+        raise ValueError("mount_honorarios_subapp requires a non-empty URL prefix.")
+    subapp = create_app(mount_prefix=normalized_prefix, **path_overrides)
+    host_app.mount(normalized_prefix, subapp)
+    return subapp
 
 
 app = create_app()
