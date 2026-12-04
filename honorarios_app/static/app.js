@@ -36,7 +36,7 @@ import {
   workspaceInputCopy, workspaceDraftSnapshot, workspaceDraftHasWork, workspaceDraftStorageKey,
   readWorkspaceDraft, writeWorkspaceDraft, createCameraPicker, createCameraThumbnailGrid,
   setBusy, runWithBusy, createActiveProgressController,
-  deriveGmailRecoveryBanner, formatAiStatusPresentation, formatAiUsageCostLine, buildPreparedDraftPreview
+  deriveGmailRecoveryBanner, formatAiStatusPresentation, formatAiOcrHelperHint, formatAiUsageCostLine, buildPreparedDraftPreview
 } from "./review_guidance.js";
 
 const APP_BASE_PATH = (() => {
@@ -3750,6 +3750,10 @@ function renderAiStatus(data) {
   }
   if (summary) {
     summary.textContent = presentation.summary;
+  }
+  const helperHint = $("#ai-ocr-helper-hint");
+  if (helperHint) {
+    helperHint.textContent = formatAiOcrHelperHint(data);
   }
   const providerSelect = $("#ai-provider");
   const modelSelect = $("#ai-gemini-model");

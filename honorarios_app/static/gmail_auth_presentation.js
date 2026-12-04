@@ -110,6 +110,31 @@ export function formatAiStatusPresentation(aiStatus) {
   };
 }
 
+export function formatAiOcrHelperHint(aiStatus) {
+  const data = aiStatus && typeof aiStatus === "object" ? aiStatus : {};
+  const provider = String(data.provider || "gemini").trim().toLowerCase();
+  const model = String(data.model || "").trim();
+  const thinking = String(data.thinking_level || "").trim();
+  const effort = String(data.reasoning_effort || "").trim();
+  const decisionsEnabled = Boolean(data.decisions_enabled);
+  const localFallback = Boolean(data.local_ocr_fallback_enabled ?? true);
+
+  let engineLabel = "Gemini 3.8 Flash / Decisions API or OpenAI fallback";
+  if (provider === "openai") {
+    const detail = effort ? ` [${effort}]` : "";
+    engineLabel = model ? `OpenAI ${model}${detail}` : "OpenAI";
+    if (localFallback) {
+      engineLabel += " + Windows OCR fallback";
+    }
+  } else if (model) {
+    const detail = thinking ? ` [${thinking}]` : "";
+    const decisionsPart = decisionsEnabled ? " / Decisions API" : "";
+    const fallbackPart = localFallback ? " + Windows OCR fallback" : "";
+    engineLabel = `${model}${detail}${decisionsPart}${fallbackPart}`;
+  }
+  return `When enabled, AI OCR (${engineLabel}) reads the source to suggest details. Check its suggestions before creating the PDF.`;
+}
+
 export function formatAiUsageCostLine(aiRecovery) {
   const data = aiRecovery && typeof aiRecovery === "object" ? aiRecovery : null;
   if (!data) return "";

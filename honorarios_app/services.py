@@ -6448,8 +6448,17 @@ def gmail_api_config_save(payload: dict[str, Any], paths: AppPaths) -> dict[str,
     return save_gmail_local_config(payload, paths.gmail_config)
 
 
-def gmail_api_oauth_start(paths: AppPaths, *, purpose: str = "drafts") -> dict[str, Any]:
-    return gmail_oauth_start(paths.gmail_config, purpose=purpose)
+def gmail_api_oauth_start(
+    paths: AppPaths,
+    *,
+    purpose: str = "drafts",
+    redirect_uri_override: str | None = None,
+) -> dict[str, Any]:
+    return gmail_oauth_start(
+        paths.gmail_config,
+        purpose=purpose,
+        redirect_uri_override=redirect_uri_override,
+    )
 
 
 def gmail_api_oauth_callback(*, code: str, state: str, paths: AppPaths, error: str = "") -> dict[str, Any]:

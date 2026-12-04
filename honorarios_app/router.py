@@ -416,9 +416,17 @@ def build_honorarios_api_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/gmail/oauth/start")
-    def api_gmail_oauth_start(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    def api_gmail_oauth_start(request: Request, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
         try:
-            return gmail_api_oauth_start(paths, purpose=str(payload.get("purpose") or "drafts"))
+            prefix = _effective_prefix(request, configured_prefix)
+            redirect_uri_override: str | None = None
+            if prefix and request.url.hostname in {"127.0.0.1", "localhost"}:
+                redirect_uri_override = f"http://{request.url.netloc}{prefix}/api/gmail/oauth/callback"
+            fn = _resolve_web_dep("gmail_api_oauth_start", gmail_api_oauth_start)
+            kwargs: dict[str, Any] = {"purpose": str(payload.get("purpose") or "drafts")}
+            if redirect_uri_override is not None:
+                kwargs["redirect_uri_override"] = redirect_uri_override
+            return fn(paths, **kwargs)
         except (IntakeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -277,6 +277,7 @@ import {{ setBusy, runWithBusy, createActiveProgressController }} from {json.dum
 import {{
   deriveGmailRecoveryBanner,
   formatAiStatusPresentation,
+  formatAiOcrHelperHint,
   formatAiUsageCostLine,
   buildPreparedDraftPreview,
 }} from {json.dumps((ROOT / 'honorarios_app/static/gmail_auth_presentation.js').as_uri())};
@@ -321,6 +322,11 @@ assert.equal(expired.showReconnect, true);
 const aiPres = formatAiStatusPresentation({{ configured: true, provider: "gemini", model: "gemini-3.8-flash", thinking_level: "low", key_source: "GEMINI_API_KEY", windows_ocr_available: true }});
 assert.equal(aiPres.pillTone, "ready");
 assert.match(aiPres.summary, /gemini-3\.8-flash/);
+const helperHint = formatAiOcrHelperHint({{ provider: "gemini", model: "gemini-3.8-flash", thinking_level: "low", decisions_enabled: true, local_ocr_fallback_enabled: true }});
+assert.match(helperHint, /gemini-3\.8-flash \[low\]/);
+assert.doesNotMatch(helperHint, /Gemini 4 Neon/);
+const openaiHint = formatAiOcrHelperHint({{ provider: "openai", model: "gpt-4.1-mini", reasoning_effort: "low", local_ocr_fallback_enabled: false }});
+assert.match(openaiHint, /OpenAI gpt-4\.1-mini/);
 
 const costLine = formatAiUsageCostLine({{
   model: "gemini-3.8-flash",

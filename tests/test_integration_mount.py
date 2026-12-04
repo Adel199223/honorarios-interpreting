@@ -242,6 +242,81 @@ class IntegrationMountReadinessTests(unittest.TestCase):
         self.assertEqual(contract.status_code, 200)
         self.assertFalse(contract.json()["send_allowed"])
 
+    def test_mounted_oauth_start_derives_host_callback_and_callback_uses_it(self):
+        cfg = {
+            "client_id": "123456-synthetic.apps.googleusercontent.com",
+            "client_secret": "synthetic-client-secret",
+            "redirect_uri": "http://127.0.0.1:8878/api/gmail/oauth/callback",
+            "token_path": str((self.paths.gmail_config.parent / "gmail-token.local.json").resolve()),
+        }
+        self.paths.gmail_config.write_text(json.dumps(cfg), encoding="utf-8")
+
+        host = FastAPI()
+        mount_honorarios_subapp(host, prefix="/honorarios", **{k: Path(v) for k, v in self.overrides.items()})
+        client = TestClient(host, base_url="http://127.0.0.1:8877")
+
+        res = client.post("/honorarios/api/gmail/oauth/start", json={"purpose": "drafts"})
+        self.assertEqual(res.status_code, 200)
+        payload = res.json()
+        self.assertEqual(payload["redirect_uri_source"], "mounted_host_request")
+        self.assertIn(
+            "redirect_uri=http%3A%2F%2F127.0.0.1%3A8877%2Fhonorarios%2Fapi%2Fgmail%2Foauth%2Fcallback",
+            payload["authorization_url"],
+        )
+        token_after_start = json.loads(Path(cfg["token_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(
+            token_after_start["oauth_redirect_uri"],
+            "http://127.0.0.1:8877/honorarios/api/gmail/oauth/callback",
+        )
+
+        captured_form: dict[str, str] = {}
+
+        def fake_exchange(form):
+            captured_form.update(form)
+            return {
+                "access_token": "fresh-access",
+                "refresh_token": "fresh-refresh",
+                "scope": "https://www.googleapis.com/auth/gmail.compose",
+            }
+
+        with patch.object(gmail_draft_api, "exchange_google_token", side_effect=fake_exchange):
+            cb_res = client.get(
+                f"/honorarios/api/gmail/oauth/callback?code=ok-code&state={payload['state']}",
+                follow_redirects=False,
+            )
+        self.assertEqual(cb_res.status_code, 200)
+        self.assertEqual(
+            captured_form.get("redirect_uri"),
+            "http://127.0.0.1:8877/honorarios/api/gmail/oauth/callback",
+        )
+        token_after_cb = json.loads(Path(cfg["token_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("oauth_redirect_uri", token_after_cb)
+
+    def test_validate_gmail_redirect_uri_and_helper_hint_copy(self):
+        from urllib.parse import parse_qs, urlsplit
+        from scripts.generate_pdf import IntakeError
+
+        self.assertEqual(
+            gmail_draft_api._validate_gmail_redirect_uri("http://127.0.0.1:8877/honorarios/api/gmail/oauth/callback"),
+            "http://127.0.0.1:8877/honorarios/api/gmail/oauth/callback",
+        )
+        for bad in (
+            "https://127.0.0.1:8877/honorarios/api/gmail/oauth/callback",
+            "http://evil.example:8877/honorarios/api/gmail/oauth/callback",
+            "http://127.0.0.1:8877/honorarios/../api/gmail/oauth/callback",
+            "http://127.0.0.1:8877/honorarios//api/gmail/oauth/callback",
+            "http://127.0.0.1:8877/honorarios/api/gmail/oauth/callback?x=1",
+        ):
+            with self.assertRaises(IntakeError):
+                gmail_draft_api._validate_gmail_redirect_uri(bad)
+
+        host = self._build_shared_host_subapp()
+        client = TestClient(host, base_url="http://127.0.0.1:8877")
+        html_text = client.get("/honorarios/").text
+        self.assertIn('id="ai-ocr-helper-hint"', html_text)
+        self.assertNotIn("AI OCR (Gemini 4 Neon", html_text)
+        self.assertIn("Gemini 3.8 Flash", html_text)
+
 
 if __name__ == "__main__":
     unittest.main()

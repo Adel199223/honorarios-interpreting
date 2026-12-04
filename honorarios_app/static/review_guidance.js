@@ -537,6 +537,7 @@ export { setBusy, runWithBusy, createActiveProgressController } from "./busy_ui.
 export {
   deriveGmailRecoveryBanner,
   formatAiStatusPresentation,
+  formatAiOcrHelperHint,
   formatAiUsageCostLine,
   buildPreparedDraftPreview,
 } from "./gmail_auth_presentation.js";

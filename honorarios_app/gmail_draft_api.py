@@ -5,6 +5,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import secrets
 import threading
 import time
@@ -321,12 +322,19 @@ def gmail_setup_payload(
     }
 
 
+_MOUNTED_GMAIL_CALLBACK_PATH_RE = re.compile(
+    r"^/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/api/gmail/oauth/callback$"
+)
+
+
 def _validate_gmail_redirect_uri(redirect_uri: str) -> str:
     value = redirect_uri.strip() or DEFAULT_GMAIL_REDIRECT_URI
     parsed = urlparse(value)
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
         raise IntakeError("Gmail redirect URI must be a local loopback URL such as http://127.0.0.1:8765/api/gmail/oauth/callback.")
-    if parsed.path != "/api/gmail/oauth/callback":
+    if parsed.query or parsed.fragment or ".." in parsed.path or "//" in parsed.path:
+        raise IntakeError("Gmail redirect URI must end with /api/gmail/oauth/callback.")
+    if parsed.path != "/api/gmail/oauth/callback" and not _MOUNTED_GMAIL_CALLBACK_PATH_RE.fullmatch(parsed.path):
         raise IntakeError("Gmail redirect URI must end with /api/gmail/oauth/callback.")
     return value
 
@@ -570,22 +578,34 @@ def gmail_status_payload(config_path: Path) -> dict[str, Any]:
     }
 
 
-def gmail_oauth_start(config_path: Path, *, purpose: str = "drafts") -> dict[str, Any]:
+def gmail_oauth_start(
+    config_path: Path,
+    *,
+    purpose: str = "drafts",
+    redirect_uri_override: str | None = None,
+) -> dict[str, Any]:
     if purpose not in {"drafts", "sent_sync"}:
         raise IntakeError("Unknown Gmail authorization purpose.")
     config = gmail_config(config_path)
     if not config["client_id"] or not config["client_secret"]:
         raise IntakeError("Gmail OAuth needs GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET or config/gmail.local.json.")
+    effective_redirect_uri = (
+        _validate_gmail_redirect_uri(redirect_uri_override)
+        if redirect_uri_override and str(redirect_uri_override).strip()
+        else config["redirect_uri"]
+    )
+    redirect_uri_source = "mounted_host_request" if redirect_uri_override and str(redirect_uri_override).strip() else config["redirect_uri_source"]
     state = secrets.token_urlsafe(24)
     scopes = GMAIL_COMPOSE_SCOPE + (" " + GMAIL_READONLY_SCOPE if purpose == "sent_sync" else "")
     with state_file_lock(config["token_path"].with_suffix(".oauth.lock")):
         token = read_gmail_token(config["token_path"])
         token.update({"oauth_state": state, "oauth_started_at": datetime.now(timezone.utc).isoformat(),
-                      "oauth_requested_scope": scopes, "oauth_purpose": purpose})
+                      "oauth_requested_scope": scopes, "oauth_purpose": purpose,
+                      "oauth_redirect_uri": effective_redirect_uri})
         write_gmail_token(config["token_path"], token)
     query = urlencode({
         "client_id": config["client_id"],
-        "redirect_uri": config["redirect_uri"],
+        "redirect_uri": effective_redirect_uri,
         "response_type": "code",
         "scope": scopes,
         "include_granted_scopes": "true",
@@ -598,7 +618,7 @@ def gmail_oauth_start(config_path: Path, *, purpose: str = "drafts") -> dict[str
         "authorization_url": f"{GOOGLE_OAUTH_AUTH_URL}?{query}",
         "state": state,
         "scope": scopes,
-        "redirect_uri_source": config["redirect_uri_source"],
+        "redirect_uri_source": redirect_uri_source,
         "gmail_api_action": "users.drafts.create",
         "draft_only": True,
         "send_allowed": False,
@@ -650,8 +670,9 @@ def gmail_oauth_callback(*, code: str, state: str, config_path: Path, error: str
         if not code:
             raise IntakeError("Gmail OAuth callback is missing an authorization code.")
         try:
+            effective_redirect_uri = str(token.get("oauth_redirect_uri") or config["redirect_uri"]).strip()
             exchanged = _oauth_exchange_checked({"client_id": config["client_id"], "client_secret": config["client_secret"],
-                "code": code, "grant_type": "authorization_code", "redirect_uri": config["redirect_uri"]})
+                "code": code, "grant_type": "authorization_code", "redirect_uri": effective_redirect_uri})
             requested = set(str(token.get("oauth_requested_scope") or GMAIL_COMPOSE_SCOPE).split())
             granted = _granted_scopes(exchanged)
             if not requested.issubset(granted) or not exchanged.get("access_token"):

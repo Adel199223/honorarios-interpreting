@@ -19,7 +19,7 @@ Manual Draft Handoff is the required draft-only boundary. Optional direct OAuth 
 | Contract compatibility | Check accepted version, fields/endpoint sequence, nested draft-only boundary and stale-review rejection. | Isolated smoke covers the current `2026-05-10.optional-gmail-boundary.v4` fields and guards. Explicit version/method negotiation belongs in the future production caller. |
 | Data ownership | Explicit runtime paths, private overlays, separate logs/profiles and reviewed mapping/import policies. | Existing ownership guards; no private imports during preparation. |
 | Concurrent local use | Identify server ownership and use separate ports. | Development helper defaults to `8878`; historical direct-launch behavior is preserved. |
-| Main-app user flow | A real LegalPDF caller plus UI, process lifecycle, errors and duplicate/correction explanations. | Future implementation and review. |
+| Main-app user flow | A real LegalPDF caller plus UI, process lifecycle, errors and duplicate/correction explanations. | Mounted `/honorarios` & `/honorarios-shadow` sub-app via `honorarios_mount.py`, `#send-to-honorarios` `postMessage` prefill, and prefix-aware OAuth callback derivation implemented; unified workspace guide lives in LegalPDF Translate `docs/assistant/UNIFIED_LEGALPDF_WORKSPACE.md`. |
 | Real document/Gmail acceptance | User-reviewed PDFs, current recipient checks and explicitly authorized draft-only operations. | Deferred; synthetic tests do not replace this acceptance. |
 | Publication/deployment | Reviewed changes, required checks and explicit publication scope. | Separate operation; preparation does not publish. |
 
