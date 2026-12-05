@@ -10,6 +10,10 @@ description: >-
 
 Use this skill whenever preparing an in-person interpreting `requerimento de honorários` PDF and unsent Gmail draft from a photo, PDF notice, or intake JSON.
 
+## Cloud / Remote Agents Mode
+
+When running on Linux inside Antigravity Remote Agents (`/home/antigravity` or `.venv-cloud`), always delegate operational execution to `legalpdf_translate`'s `.agents/skills/legalpdf-cloud-operations/SKILL.md` (`tooling/legalpdf_cloud_ops.py`) instead of Windows PowerShell or direct `gmail` CLI commands, and never modify source code for routine fee-request tasks.
+
 ## 1. Classify and Inspect Source
 
 1. Confirm the source is an in-person interpreting service.

@@ -30,8 +30,10 @@ from .services import (
     LEGALPDF_ADAPTER_CONTRACT_VERSION,
     AppPaths,
     _pymupdf_available,
+    _sync_venue_fields_on_edit,
     apply_numbered_answers,
     effective_intake_for_profile,
+    fold_match_text,
     manual_handoff_packet,
     preflight_intakes,
     prepare_intakes,
@@ -238,11 +240,39 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
         patch = load_json(Path(args.patch_json).expanduser().resolve())
         if not isinstance(patch, dict):
             raise IntakeError("--patch-json must point to a JSON object.")
+        old_place = str(intake.get("service_place") or "").strip()
+        old_entity = str(intake.get("service_entity") or "").strip()
+        old_payment = str(intake.get("payment_entity") or "").strip()
         for key, value in patch.items():
             if key == "transport" and isinstance(value, dict) and isinstance(intake.get("transport"), dict):
                 intake["transport"].update(value)
             else:
                 intake[key] = copy.deepcopy(value)
+        if "service_place" in patch and "service_place_phrase" not in patch:
+            _sync_venue_fields_on_edit(
+                intake,
+                field="service_place",
+                old_place=old_place,
+                old_entity=old_entity,
+                new_value=str(patch.get("service_place") or ""),
+            )
+        elif "service_entity" in patch and "service_place_phrase" not in patch:
+            _sync_venue_fields_on_edit(
+                intake,
+                field="service_entity",
+                old_place=old_place,
+                old_entity=old_entity,
+                new_value=str(patch.get("service_entity") or ""),
+            )
+        if (
+            "payment_entity" in patch
+            and "addressee" not in patch
+            and fold_match_text(str(patch.get("payment_entity") or "")) != fold_match_text(old_payment)
+        ):
+            intake["addressee"] = ""
+            if "recipient_email" not in patch:
+                intake["court_email"] = ""
+                intake["court_email_key"] = ""
 
     if args.answers and str(args.answers).strip():
         reviewed = apply_numbered_answers({"intake": intake, "answers": str(args.answers)}, paths)

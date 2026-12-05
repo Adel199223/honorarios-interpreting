@@ -432,6 +432,199 @@ class CloudCliTests(unittest.TestCase):
         self.assertEqual(recorded["status"], "recorded")
         self.assertEqual(recorded["cloud_delivery_stage"], "generated")
 
+    def test_venue_change_via_patch_and_answers_refreshes_service_place_phrase(self) -> None:
+        intake_path = self._write_intake(
+            "venue_patch_case",
+            {
+                "case_number": "111/26.0TSTXX",
+                "service_date": "2026-10-20",
+                "service_date_source": "user_confirmed",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                "payment_entity": "Example Court",
+                "service_entity": "Old Police Station",
+                "service_entity_type": "police",
+                "entities_differ": True,
+                "service_place": "Old Police Station",
+                "service_place_phrase": "em diligência realizada no Old Police Station",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-10-21",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+            },
+        )
+        patch_path = self.root / "venue_patch.json"
+        patch_path.write_text(
+            json.dumps({"service_place": "Esquadra da PSP de Beja"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        code_rev, reviewed = _run_cli(
+            [
+                "review",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--intake",
+                str(intake_path),
+                "--patch-json",
+                str(patch_path),
+            ]
+        )
+        self.assertEqual(code_rev, 0, reviewed)
+        self.assertEqual(reviewed["service_place"], "Esquadra da PSP de Beja")
+        code_prep, prepared = _run_cli(
+            ["prepare", "--runtime-root", str(self.runtime_root), "--intake", str(intake_path)]
+        )
+        self.assertEqual(code_prep, 0, prepared)
+        text = _pdf_text(Path(prepared["items"][0]["pdf_path"]))
+        self.assertIn("na Esquadra da PSP de Beja", text)
+        self.assertNotIn("Old Police Station", text)
+
+        # Also check numbered answers flow updating service_place (PJ notice with stale phrase)
+        intake_answers = self._write_intake(
+            "venue_answers_case",
+            {
+                "case_number": "112/26.0TSTXX",
+                "service_date": "2026-10-20",
+                "service_date_source": "user_confirmed",
+                "source_text": "Polícia Judiciária - Diretoria do Sul\nProcesso 112/26.0TSTXX",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                "payment_entity": "Example Court",
+                "service_entity": "Polícia Judiciária",
+                "service_entity_type": "police",
+                "entities_differ": True,
+                "service_place": "",
+                "service_place_phrase": "em diligência realizada no Old Venue",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-10-21",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+            },
+        )
+        code_ans, ans_rev = _run_cli(
+            [
+                "review",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--intake",
+                str(intake_answers),
+                "--answers",
+                "1. Posto da GNR de Serpa",
+            ]
+        )
+        self.assertEqual(code_ans, 0, ans_rev)
+        code_prep2, prepared2 = _run_cli(
+            ["prepare", "--runtime-root", str(self.runtime_root), "--intake", str(intake_answers)]
+        )
+        self.assertEqual(code_prep2, 0, prepared2)
+        self.assertEqual(prepared2["status"], "prepared", prepared2)
+        text2 = _pdf_text(Path(prepared2["items"][0]["pdf_path"]))
+        self.assertIn("no Posto da GNR de Serpa", text2)
+        self.assertNotIn("Old Venue", text2)
+
+    def test_portuguese_addressee_normalization_matches_directory_and_enriches_locality(self) -> None:
+        # 1) Without matching directory record, "Ministério Público office" + "Cuba" composes "Ministério Público de Cuba"
+        intake_no_dir = self._write_intake(
+            "mp_no_dir",
+            {
+                "case_number": "113/26.0TSTXX",
+                "service_date": "2026-01-01",
+                "service_date_source": "user_confirmed",
+                "payment_entity": "",
+                "service_entity": "",
+                "service_place": "Cuba",
+                "claim_interpreting": True,
+                "claim_transport": True,
+                "transport": {
+                    "origin": "Example City",
+                    "destination": "Cuba",
+                    "km_one_way": 26,
+                    "round_trip_phrase": "ida_volta",
+                },
+                "closing_city": "Example City",
+                "closing_date": "2026-01-02",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+            },
+        )
+        code_rev, rev = _run_cli(
+            [
+                "review",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--intake",
+                str(intake_no_dir),
+                "--answers",
+                "1. Ministério Público office",
+            ]
+        )
+        self.assertEqual(code_rev, 0, rev)
+        self.assertEqual(rev["payment_entity"], "Ministério Público de Cuba")
+        code_prep, prep = _run_cli(["prepare", "--runtime-root", str(self.runtime_root), "--intake", str(intake_no_dir)])
+        self.assertEqual(code_prep, 0, prep)
+        text = _pdf_text(Path(prep["items"][0]["pdf_path"]))
+        self.assertIn("Ministério Público de Cuba", text)
+        self.assertNotIn("office", text.lower())
+
+        # 2) With directory record present, resolves official name & court email automatically
+        court_file = self.runtime_root / "data" / "court-emails.json"
+        courts = json.loads(court_file.read_text(encoding="utf-8"))
+        courts.append(
+            {
+                "key": "cuba-mp",
+                "name": "Ministério Público - Procuradoria de Cuba",
+                "city": "Cuba",
+                "email": "cuba.mp@tribunais.example.test",
+                "payment_entity_aliases": ["Ministério Público de Cuba"],
+            }
+        )
+        court_file.write_text(json.dumps(courts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        intake_with_dir = self._write_intake(
+            "mp_with_dir",
+            {
+                "case_number": "114/26.0TSTXX",
+                "service_date": "2026-01-01",
+                "service_date_source": "user_confirmed",
+                "payment_entity": "Ministério Público office",
+                "service_place": "Cuba",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-01-02",
+            },
+        )
+        code_rev2, rev2 = _run_cli(
+            ["review", "--runtime-root", str(self.runtime_root), "--intake", str(intake_with_dir)]
+        )
+        self.assertEqual(code_rev2, 0, rev2)
+        self.assertEqual(rev2["payment_entity"], "Ministério Público - Procuradoria de Cuba")
+        self.assertEqual(rev2["recipient_email"], "cuba.mp@tribunais.example.test")
+
+    def test_english_addressee_leakage_blocked_while_synthetic_example_allowed(self) -> None:
+        bad_intake = self._write_intake(
+            "english_leak",
+            {
+                "case_number": "115/26.0TSTXX",
+                "service_date": "2026-10-20",
+                "service_date_source": "user_confirmed",
+                "addressee": "Exmo. Sr. Juiz de Direito\nDistrict Court Office",
+                "payment_entity": "District Court Office",
+                "service_entity": "District Court Office",
+                "service_entity_type": "court",
+                "entities_differ": False,
+                "service_place": "District Court Office",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-10-21",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+            },
+        )
+        code, blocked = _run_cli(["prepare", "--runtime-root", str(self.runtime_root), "--intake", str(bad_intake)])
+        self.assertEqual(code, 0)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("untranslated English text", blocked["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

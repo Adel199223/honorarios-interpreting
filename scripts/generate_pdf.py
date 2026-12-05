@@ -20,6 +20,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 try:
     from scripts.entity_rules import (
         build_service_place_clause,
+        english_addressee_leakage_token,
         has_pj_host_building,
         is_non_court_service_type,
         normalize_text,
@@ -32,6 +33,7 @@ try:
 except ModuleNotFoundError:
     from entity_rules import (
         build_service_place_clause,
+        english_addressee_leakage_token,
         has_pj_host_building,
         is_non_court_service_type,
         normalize_text,
@@ -461,6 +463,13 @@ def build_rendered_request(intake: dict[str, Any], profile: dict[str, Any]) -> R
     case_number = require_text(intake, "case_number")
     service_date = parse_iso_date(get_service_date_value(intake), "service_date")
     addressee = str(intake.get("addressee") or entities["payment_entity"]).strip()
+    leak_token = english_addressee_leakage_token(addressee)
+    if leak_token:
+        raise IntakeError(
+            f"Addressee contains untranslated English text ('{leak_token}'). "
+            "Provide the official Portuguese addressee including the city/locality "
+            "(for example, 'Ministério Público de <Cidade>' or 'Tribunal Judicial de <Cidade>')."
+        )
     service_entity = str(entities["service_entity"]).strip()
     if not service_entity:
         service_entity = require_text(intake, "service_place")
