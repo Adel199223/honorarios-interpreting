@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import hmac
 import json
 import mimetypes
 import secrets
@@ -38,6 +39,7 @@ from .services import (
     record_draft,
     recover_source_upload,
     review_intake_with_profile_evidence,
+    stable_json_hash,
 )
 
 
@@ -399,6 +401,44 @@ def cmd_record_cloud_op(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(manifest, dict) or not isinstance(manifest.get("prepared_review"), dict):
         raise IntakeError("Matching prepared manifest with prepared_review tokens was not found.")
     prepared_review = manifest["prepared_review"]
+    material = manifest.get("prepared_review_material")
+    if not isinstance(material, dict) or not material:
+        raise IntakeError("Prepared review manifest is missing prepared_review_material.")
+
+    expected_fp = stable_json_hash(material)
+    recorded_fp = str(prepared_review.get("review_fingerprint") or "").strip()
+    if not recorded_fp or not hmac.compare_digest(recorded_fp, expected_fp):
+        raise IntakeError("Prepared review manifest integrity check failed (review_fingerprint mismatch).")
+
+    resolved_payload_str = str(payload_path)
+    allowed_payloads = {
+        str(Path(str(item)).expanduser().resolve())
+        for item in (prepared_review.get("payload_paths") or [])
+        if str(item or "").strip()
+    }
+    if resolved_payload_str not in allowed_payloads:
+        raise IntakeError("Prepared draft payload is not listed in prepared_review payload_paths.")
+
+    targets = [t for t in (material.get("targets") or []) if isinstance(t, dict)]
+    matched_target = next(
+        (
+            t
+            for t in targets
+            if str(t.get("draft_payload") or "").strip()
+            and str(Path(str(t["draft_payload"])).expanduser().resolve()) == resolved_payload_str
+        ),
+        None,
+    )
+    if matched_target is None:
+        raise IntakeError("Prepared draft payload does not match any target in prepared_review_material.")
+    pdf_raw = str(matched_target.get("pdf") or "").strip()
+    if pdf_raw:
+        pdf_file = Path(pdf_raw).expanduser().resolve()
+        if not pdf_file.is_file():
+            raise IntakeError(f"Prepared PDF missing for cross-process verification: {pdf_file}")
+        expected_pdf_sha = str(matched_target.get("pdf_sha256") or "").strip()
+        if expected_pdf_sha and _sha256_file(pdf_file) != expected_pdf_sha:
+            raise IntakeError("Prepared PDF SHA-256 mismatch during cross-process verification.")
 
     payload_sha = _sha256_file(payload_path)
     stage = str(getattr(args, "delivery_stage", "generated") or "generated").strip().lower()
@@ -425,6 +465,7 @@ def cmd_record_cloud_op(args: argparse.Namespace) -> dict[str, Any]:
         },
         paths,
         require_handoff_reviewed_for_prepared_payload=True,
+        _trusted_prepared_recovery=prepared_review,
     )
     after_dup = read_json_list(paths.duplicate_index)
     after_log = read_json_list(paths.draft_log)

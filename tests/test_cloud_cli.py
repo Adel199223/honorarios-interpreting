@@ -6,6 +6,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -372,6 +374,63 @@ class CloudCliTests(unittest.TestCase):
                 _default_legalpdf_settings_path(platform_name="posix").as_posix().lstrip("C:"),
                 "/tmp/custom-appdata/LegalPDFTranslate/settings.json",
             )
+
+    def test_cross_process_subprocess_prepare_then_record(self) -> None:
+        intake_path = self._write_intake(
+            "cross_process_case",
+            {
+                "case_number": "110/26.0TSTXX",
+                "service_date": "2026-10-20",
+                "service_date_source": "user_confirmed",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                "payment_entity": "Example Court",
+                "service_entity": "Example Court",
+                "service_entity_type": "court",
+                "entities_differ": False,
+                "service_place": "Example Court",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-10-21",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+            },
+        )
+        repo_root = str(Path(__file__).resolve().parents[1])
+        env = {**os.environ, "PYTHONPATH": repo_root}
+        prep_proc = subprocess.run(
+            [sys.executable, "-m", "honorarios_app.cloud_cli", "prepare", "--runtime-root", str(self.runtime_root), "--intake", str(intake_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(prep_proc.returncode, 0, prep_proc.stderr)
+        prepared = json.loads(prep_proc.stdout)
+        self.assertEqual(prepared["status"], "prepared")
+        payload_path = prepared["handoffs"][0]["payload_path"]
+
+        rec_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "honorarios_app.cloud_cli",
+                "record-cloud-op",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--payload",
+                payload_path,
+                "--delivery-stage",
+                "generated",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(rec_proc.returncode, 0, rec_proc.stderr or rec_proc.stdout)
+        recorded = json.loads(rec_proc.stdout)
+        self.assertEqual(recorded["status"], "recorded")
+        self.assertEqual(recorded["cloud_delivery_stage"], "generated")
 
 
 if __name__ == "__main__":
