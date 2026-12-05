@@ -261,7 +261,35 @@ class CloudCliTests(unittest.TestCase):
         code_rec, recorded = _run_cli(["record-cloud-op", "--runtime-root", str(self.runtime_root), "--payload", payload_path])
         self.assertEqual(code_rec, 0)
         self.assertEqual(recorded["status"], "recorded")
+        self.assertEqual(recorded["cloud_delivery_stage"], "generated")
         self.assertTrue(recorded["draft_id"].startswith("cloud-prepared-"))
+
+        with self.assertRaises(SystemExit):
+            _run_cli(
+                [
+                    "record-cloud-op",
+                    "--runtime-root",
+                    str(self.runtime_root),
+                    "--payload",
+                    payload_path,
+                    "--delivery-stage",
+                    "sent",
+                ]
+            )
+
+        code_stage, rec_stage = _run_cli(
+            [
+                "record-cloud-op",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--payload",
+                payload_path,
+                "--delivery-stage",
+                "drafted",
+            ]
+        )
+        self.assertEqual(code_stage, 0)
+        self.assertEqual(rec_stage["cloud_delivery_stage"], "drafted")
 
         # Repeating prepare for the same case/date must now block as duplicate!
         code_dup, dup_res = _run_cli(["prepare", "--runtime-root", str(self.runtime_root), "--intake", intake_path])

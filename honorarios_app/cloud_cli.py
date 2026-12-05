@@ -401,9 +401,12 @@ def cmd_record_cloud_op(args: argparse.Namespace) -> dict[str, Any]:
     prepared_review = manifest["prepared_review"]
 
     payload_sha = _sha256_file(payload_path)
+    stage = str(getattr(args, "delivery_stage", "generated") or "generated").strip().lower()
+    if stage == "sent" or stage not in {"generated", "drafted", "submitted"}:
+        raise IntakeError(f"Forbidden or invalid cloud delivery stage '{stage}'.")
     draft_id = str(args.draft_id or "").strip() or f"cloud-prepared-{payload_sha[:12]}"
     message_id = str(args.message_id or "").strip() or f"cloud-msg-{payload_sha[:12]}"
-    notes = str(args.notes or "").strip() or "Prepared and recorded via LegalPDF Honorários Cloud CLI (unsent)."
+    notes = str(args.notes or "").strip() or f"Prepared and recorded via LegalPDF Honorários Cloud CLI. Cloud stage: {stage} (unsent)."
 
     before_dup_len = len(read_json_list(paths.duplicate_index))
     before_log_len = len(read_json_list(paths.draft_log))
@@ -429,6 +432,7 @@ def cmd_record_cloud_op(args: argparse.Namespace) -> dict[str, Any]:
     new_log_entries = after_log[before_log_len:] if len(after_log) >= before_log_len else after_log
     return {
         "status": "recorded",
+        "cloud_delivery_stage": stage,
         "draft_id": draft_id,
         "message_id": message_id,
         "record": record_result,
@@ -478,6 +482,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--runtime-root", required=True)
     p_record.add_argument("--payload", required=True, help="Prepared .draft.json path.")
     p_record.add_argument("--manifest", default="", help="Optional prepared manifest JSON path.")
+    p_record.add_argument(
+        "--delivery-stage",
+        default="generated",
+        choices=["generated", "drafted", "submitted"],
+        help="Non-sent cloud delivery stage (sent is forbidden).",
+    )
     p_record.add_argument("--draft-id", default="", help="Optional Gmail draft ID (defaults to cloud-prepared-<hash>).")
     p_record.add_argument("--message-id", default="", help="Optional Gmail message ID.")
     p_record.add_argument("--thread-id", default="", help="Optional Gmail thread ID.")
