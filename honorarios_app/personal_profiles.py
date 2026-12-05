@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import secrets
 from datetime import datetime, timezone
@@ -15,7 +16,20 @@ from scripts.state_store import atomic_write_json
 
 DEFAULT_PRIMARY_PROFILE_ID = "primary"
 PROFILE_STORE_SCHEMA_VERSION = 1
-LEGALPDF_SETTINGS_PATH = Path.home() / "AppData" / "Roaming" / "LegalPDFTranslate" / "settings.json"
+
+
+def _default_legalpdf_settings_path(*, platform_name: str | None = None) -> Path:
+    """Resolve LegalPDF Translate settings.json across Windows and POSIX hosts."""
+    effective_os = platform_name or os.name
+    if effective_os == "nt":
+        return Path.home() / "AppData" / "Roaming" / "LegalPDFTranslate" / "settings.json"
+    appdata = str(os.environ.get("APPDATA") or "").strip()
+    if appdata:
+        return Path(appdata).expanduser() / "LegalPDFTranslate" / "settings.json"
+    return Path.home() / ".legalpdf_translate" / "LegalPDFTranslate" / "settings.json"
+
+
+LEGALPDF_SETTINGS_PATH = _default_legalpdf_settings_path()
 LEGALPDF_PROFILE_IMPORT_CONFIRMATION_PHRASE = "COPY LEGALPDF PROFILES"
 
 DEFAULT_PROFILE_DISTANCES = {

@@ -18,7 +18,7 @@ from scripts import run_portable_tests as runner
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {
     'quick': ['test_portable_groups.py', 'test_intake_rules.py', 'test_pdf_rules.py', 'test_canonical_template.py', 'test_email_rules.py',
-              'test_source_evidence.py', 'test_service_profile_selection.py', 'test_review_guidance.py', 'test_claim_options.py', 'test_claim_options_ui.py', 'test_email_routing.py', 'test_email_routing_ui.py', 'test_source_email_groups.py', 'test_ocr_and_bootstrap.py', 'test_gmail_draft_only_security.py'],
+              'test_source_evidence.py', 'test_service_profile_selection.py', 'test_review_guidance.py', 'test_claim_options.py', 'test_claim_options_ui.py', 'test_email_routing.py', 'test_email_routing_ui.py', 'test_source_email_groups.py', 'test_ocr_and_bootstrap.py', 'test_gmail_draft_only_security.py', 'test_cloud_cli.py'],
     'intake': ['test_intake_rules.py', 'test_source_evidence.py', 'test_service_profile_selection.py', 'test_public_runtime.py',
                'test_source_decisions.py', 'test_public_ai_recovery.py', 'test_multi_case_sources.py', 'test_claim_options.py', 'test_email_routing.py', 'test_source_email_groups.py', 'test_google_photos.py', 'test_photo_metadata.py', 'test_source_location.py', 'test_request_exclusions.py', 'test_request_exclusion_guards.py', 'test_gnr_city_default.py', 'test_early_duplicates.py', 'test_confirmed_locations.py', 'test_confirmed_location_integration.py', 'test_ocr_and_bootstrap.py'],
     'quality': ['test_source_decisions.py', 'test_photo_defaults.py', 'test_multi_case_sources.py', 'test_source_location.py', 'test_request_exclusions.py', 'test_request_exclusion_guards.py', 'test_gnr_city_default.py', 'test_confirmed_locations.py', 'test_confirmed_location_integration.py'],
@@ -27,7 +27,7 @@ EXPECTED = {
     'ui': ['test_workspace_draft.py', 'test_browser_iab_smoke.py', 'test_review_guidance.py', 'test_public_ui.py', 'test_claim_options_ui.py', 'test_email_routing_ui.py', 'test_camera_folder.py', 'test_camera_picker_ui.py', 'test_gmail_sent_sync_ui.py', 'test_ocr_and_bootstrap.py'],
     'package': ['test_dev_environment.py', 'test_installed_wheel.py', 'test_prepared_candidate.py',
                 'test_public_repo_gate.py', 'test_public_publication.py'],
-    'integration': ['test_public_adapter.py', 'test_local_backup.py', 'test_ocr_and_bootstrap.py', 'test_gmail_draft_only_security.py', 'test_integration_mount.py'],
+    'integration': ['test_public_adapter.py', 'test_local_backup.py', 'test_ocr_and_bootstrap.py', 'test_gmail_draft_only_security.py', 'test_integration_mount.py', 'test_cloud_cli.py'],
 }
 
 

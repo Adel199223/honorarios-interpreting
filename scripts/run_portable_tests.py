@@ -36,6 +36,7 @@ PUBLIC_TEST_FILES = frozenset({
     'test_ocr_and_bootstrap.py',
     'test_gmail_draft_only_security.py',
     'test_integration_mount.py',
+    'test_cloud_cli.py',
 })
 PUBLIC_EVALUATION_FILES = frozenset({'examples/source-quality-cases.json'})
 

@@ -1800,12 +1800,44 @@ def pdf_text_from_bytes(content: bytes) -> str:
     return _pdf_text_and_page_count(content)[0]
 
 
+def _pymupdf_available() -> bool:
+    try:
+        import fitz  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    return hasattr(fitz, "open")
+
+
+def _render_pdf_pages_with_pymupdf(pdf_path: Path, prefix: Path, *, max_pages: int, dpi: int = 200) -> list[Path]:
+    """Render up to `max_pages` PDF pages to PNGs using optional PyMuPDF (`fitz`)."""
+    import fitz  # type: ignore[import-not-found]
+
+    paths: list[Path] = []
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    with fitz.open(str(pdf_path)) as doc:
+        limit = min(len(doc), max(1, int(max_pages)))
+        for index in range(limit):
+            pix = doc[index].get_pixmap(dpi=dpi)
+            out_path = Path(f"{prefix}-{index + 1}.png")
+            pix.save(str(out_path))
+            paths.append(out_path.resolve())
+    return paths
+
+
 def render_pdf_pages_for_source(pdf_path: Path, *, max_pages: int = MAX_PDF_OCR_PAGES) -> tuple[list[Path], list[str]]:
     warnings: list[str] = []
+    prefix = pdf_path.parent / f"{pdf_path.stem}_page"
     pdftoppm = shutil.which("pdftoppm")
     if not pdftoppm:
+        if _pymupdf_available():
+            try:
+                paths = _render_pdf_pages_with_pymupdf(pdf_path, prefix, max_pages=max_pages, dpi=200)
+                if not paths:
+                    warnings.append("PyMuPDF rendered no page images for this weak/scanned PDF.")
+                return paths, warnings
+            except Exception as exc:
+                return [], [f"PyMuPDF could not render weak/scanned PDF pages: {exc}"]
         return [], ["pdftoppm is not available; weak/scanned PDF page images could not be rendered for preview or AI recovery."]
-    prefix = pdf_path.parent / f"{pdf_path.stem}_page"
     try:
         result = subprocess.run(
             [pdftoppm, "-png", "-r", "200", "-f", "1", "-l", str(max_pages), str(pdf_path), str(prefix)],
@@ -8116,7 +8148,7 @@ def prepare_intakes(
 
     effective_render_previews = render_previews
     preview_warning = ""
-    if render_previews and not shutil.which("pdftoppm"):
+    if render_previews and not shutil.which("pdftoppm") and not _pymupdf_available():
         effective_render_previews = False
         preview_warning = "pdftoppm is not available; PDF generated without PNG preview."
 
