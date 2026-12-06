@@ -729,6 +729,175 @@ class CloudCliTests(unittest.TestCase):
         self.assertEqual(code_down, 2)
         self.assertIn("cannot be downgraded", down["error"])
 
+    def test_mark_delivery_status_verified_sent_validation_upgrade_and_merge(self) -> None:
+        from honorarios_app.backup import merge_history
+
+        intake_path = self._write_intake(
+            "verified_sent_case",
+            {
+                "case_number": "117/26.0TSTXX",
+                "service_date": "2026-10-24",
+                "service_date_source": "user_confirmed",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                "payment_entity": "Example Court",
+                "service_entity": "Example Court",
+                "service_entity_type": "court",
+                "entities_differ": False,
+                "service_place": "Example Court",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-10-25",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+            },
+        )
+        code_p, prep = _run_cli(["prepare", "--runtime-root", str(self.runtime_root), "--intake", str(intake_path)])
+        self.assertEqual(code_p, 0, prep)
+        pdf_sha = prep["items"][0]["pdf_sha256"]
+        code_r, rec = _run_cli(
+            [
+                "record-cloud-op",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--payload",
+                prep["handoffs"][0]["payload_path"],
+                "--delivery-stage",
+                "drafted",
+                "--draft-id",
+                "r-synth-117",
+                "--message-id",
+                "m-synth-117",
+            ]
+        )
+        self.assertEqual(code_r, 0, rec)
+
+        # Reject missing exact attachment hash or wrong method
+        code_bad, bad = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--draft-id",
+                "r-synth-117",
+                "--stage",
+                "verified_sent",
+                "--sent-message-id",
+                "sent-msg-1",
+                "--sent-thread-id",
+                "sent-thr-1",
+                "--sent-at",
+                "2026-10-26T10:15:00+00:00",
+                "--verification-method",
+                "guessed_missing_draft",
+                "--sent-attachment-sha256",
+                pdf_sha,
+            ]
+        )
+        self.assertEqual(code_bad, 2)
+        self.assertIn("gmail_sent_exact_attachments", bad["error"])
+
+        # First mark manual_sent, then upgrade cleanly to verified_sent with exact proof
+        code_m, man = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--draft-id",
+                "r-synth-117",
+                "--stage",
+                "manual_sent",
+                "--user-confirmed-sent",
+                "--sent-date",
+                "2026-10-26",
+            ]
+        )
+        self.assertEqual(code_m, 0, man)
+        self.assertEqual(man["cloud_delivery_stage"], "manual_sent")
+
+        code_v, ver = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--draft-id",
+                "r-synth-117",
+                "--stage",
+                "verified_sent",
+                "--sent-message-id",
+                "sent-msg-1",
+                "--sent-thread-id",
+                "sent-thr-1",
+                "--sent-at",
+                "2026-10-26T10:15:00+00:00",
+                "--sent-date",
+                "2026-10-26",
+                "--verification-method",
+                "gmail_sent_exact_attachments",
+                "--sent-attachment-sha256",
+                pdf_sha,
+            ]
+        )
+        self.assertEqual(code_v, 0, ver)
+        self.assertEqual(ver["cloud_delivery_stage"], "verified_sent")
+        self.assertEqual(ver["ledger_status"], "sent")
+        self.assertEqual(ver["verification_method"], "gmail_sent_exact_attachments")
+        self.assertEqual(ver["sent_attachment_sha256"], [pdf_sha])
+        self.assertFalse(ver["user_confirmed_sent"])
+
+        # Confirm merge_history accepts manual_sent -> verified_sent cleanly
+        merged_log = merge_history(man["draft_log_entries"], ver["draft_log_entries"], duplicate=False)
+        self.assertEqual(len(merged_log), 1)
+        self.assertEqual(merged_log[0]["verification_method"], "gmail_sent_exact_attachments")
+        merged_dup = merge_history(man["duplicate_index_entries"], ver["duplicate_index_entries"], duplicate=True)
+        self.assertEqual(len(merged_dup), 1)
+        self.assertEqual(merged_dup[0]["verification_method"], "gmail_sent_exact_attachments")
+
+    def test_guard_command_hook_decisions_cross_platform(self) -> None:
+        import importlib.util
+
+        hook_path = Path(__file__).resolve().parents[1] / ".agents" / "hooks" / "guard_command.py"
+        spec = importlib.util.spec_from_file_location("honorarios_guard_command", hook_path)
+        assert spec is not None and spec.loader is not None
+        hook_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook_mod)
+
+        for denied in (
+            "gmail mutate send --to a@example.test",
+            "AGY_UNATTENDED=1 /opt/antigravity/bin/gmail --json mutate send-draft r-1",
+            "$env:AGY_UNATTENDED='1'; gmail.exe mutate send-with-attachment --to a@example.test",
+            "env VAR=1 gmail --legacy-mode=allowed reply m-1",
+            "gmail mutate forward m-1 a@example.test",
+            "gmail mutate react --message m-1 --emoji hi",
+            "gmail mutate trash m-1",
+            "gmail mutate delete-draft r-1",
+            "gmail mutate delete-label l-1",
+            "gmail mutate delete-reaction --message m-1",
+            "echo ok && gmail mutate send --to a@example.test",
+        ):
+            with self.subTest(denied=denied):
+                self.assertEqual(hook_mod.inspect_command(denied)["decision"], "deny")
+
+        for asked in (
+            "gmail mutate archive m-1",
+            "gmail mutate update-draft r-1 --body hi",
+            "gmail mutate batch-modify m-1 --add-labels X",
+            "gmail mutate thread-modify t-1 --add STARRED",
+            "gmail mutate filter-apply f-1",
+        ):
+            with self.subTest(asked=asked):
+                self.assertEqual(hook_mod.inspect_command(asked)["decision"], "ask")
+
+        for allowed in (
+            "gmail mutate send --help",
+            "gmail readonly search 'from:court' --json",
+            "gmail readonly download-attachment m-1 a-1 out.pdf",
+            "gmail mutate create-draft --to a@example.test --subject S --body-file b.txt",
+            "gmail auth status",
+            "python3 tooling/legalpdf_cloud_ops.py gmail-verify-sent --runtime-dir /tmp/rt",
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertEqual(hook_mod.inspect_command(allowed)["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

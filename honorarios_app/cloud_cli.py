@@ -8,12 +8,14 @@ import hashlib
 import hmac
 import json
 import mimetypes
+import re
 import secrets
 import shutil
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from scripts.generate_pdf import (
     CANONICAL_TEMPLATE_VERSION,
@@ -534,11 +536,16 @@ def _next_strictly_newer_iso(*previous_stamps: Any) -> str:
     return floor.isoformat()
 
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
     paths = build_runtime_paths(args.runtime_root)
     stage = str(args.stage or "").strip().lower()
-    if stage not in {"prepared", "drafted", "submitted", "manual_sent"}:
-        raise IntakeError(f"Unsupported delivery stage '{stage}'. Choose prepared, drafted, submitted, or manual_sent.")
+    if stage not in {"prepared", "drafted", "submitted", "manual_sent", "verified_sent"}:
+        raise IntakeError(
+            f"Unsupported delivery stage '{stage}'. Choose prepared, drafted, submitted, manual_sent, or verified_sent."
+        )
     user_confirmed_sent = bool(getattr(args, "user_confirmed_sent", False))
     if stage == "manual_sent" and not user_confirmed_sent:
         raise IntakeError(
@@ -546,6 +553,18 @@ def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
             "Never infer that an email was sent."
         )
     sent_date = str(getattr(args, "sent_date", "") or "").strip()
+    sent_message_id = str(getattr(args, "sent_message_id", "") or "").strip()
+    sent_thread_id = str(getattr(args, "sent_thread_id", "") or "").strip()
+    sent_at = str(getattr(args, "sent_at", "") or "").strip()
+    verification_method = str(getattr(args, "verification_method", "") or "").strip()
+    raw_hashes = getattr(args, "sent_attachment_sha256", None) or []
+    parsed_hashes: list[str] = []
+    for item in raw_hashes:
+        for part in str(item or "").split(","):
+            cleaned = part.strip().lower()
+            if cleaned:
+                parsed_hashes.append(cleaned)
+
     if stage == "manual_sent":
         if sent_date:
             try:
@@ -554,6 +573,33 @@ def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
                 raise IntakeError("--sent-date must be in YYYY-MM-DD format.") from exc
         else:
             sent_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    elif stage == "verified_sent":
+        if verification_method != "gmail_sent_exact_attachments":
+            raise IntakeError(
+                "verified_sent requires --verification-method gmail_sent_exact_attachments."
+            )
+        if not sent_message_id or not sent_thread_id:
+            raise IntakeError("verified_sent requires both --sent-message-id and --sent-thread-id.")
+        if not sent_at:
+            raise IntakeError("verified_sent requires timezone-aware ISO-8601 --sent-at.")
+        try:
+            sent_at_dt = datetime.fromisoformat(sent_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise IntakeError("--sent-at must be a valid ISO-8601 timestamp.") from exc
+        if sent_at_dt.tzinfo is None:
+            raise IntakeError("--sent-at must include timezone information.")
+        if sent_date:
+            try:
+                datetime.strptime(sent_date, "%Y-%m-%d")
+            except ValueError as exc:
+                raise IntakeError("--sent-date must be in YYYY-MM-DD format.") from exc
+        else:
+            sent_date = sent_at_dt.astimezone(ZoneInfo("Europe/Lisbon")).date().isoformat()
+        if not parsed_hashes or any(not _SHA256_RE.fullmatch(h) for h in parsed_hashes):
+            raise IntakeError(
+                "verified_sent requires at least one valid 64-character lowercase hex --sent-attachment-sha256."
+            )
+        parsed_hashes = sorted(parsed_hashes)
 
     target_draft_id = str(getattr(args, "draft_id", "") or "").strip()
     target_case = normalize_case_number(str(getattr(args, "case_number", "") or "").strip()) if getattr(args, "case_number", "") else ""
@@ -599,12 +645,27 @@ def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
         target_log = matches[0]
         draft_id = str(target_log.get("draft_id") or "").strip()
         current_status = str(target_log.get("status") or "active").strip().lower()
+        current_method = str(target_log.get("verification_method") or "").strip()
+        current_stage = str(target_log.get("cloud_delivery_stage") or "").strip().lower()
         if current_status in {"trashed", "superseded", "not_found", "archived"}:
             raise IntakeError(f"Cannot update delivery stage for retired draft '{draft_id}' (status={current_status}).")
-        if current_status == "sent" and stage != "manual_sent":
-            raise IntakeError(
-                f"Fee request '{draft_id}' is already marked sent and cannot be downgraded to '{stage}'."
-            )
+        if current_status == "sent":
+            if stage in {"prepared", "drafted", "submitted"}:
+                raise IntakeError(
+                    f"Fee request '{draft_id}' is already marked sent and cannot be downgraded to '{stage}'."
+                )
+            if stage == "verified_sent":
+                can_upgrade_manual = (
+                    current_method == "user_confirmed_manual_gmail_send" or current_stage == "manual_sent"
+                )
+                same_verified = (
+                    current_method == "gmail_sent_exact_attachments"
+                    and str(target_log.get("sent_message_id") or "").strip() == sent_message_id
+                )
+                if not can_upgrade_manual and not same_verified:
+                    raise IntakeError(
+                        f"Fee request '{draft_id}' already has conflicting verified sent evidence."
+                    )
 
         linked_dups = [row for row in duplicate_index if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id]
         if not linked_dups:
@@ -634,6 +695,29 @@ def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
                 dup["manual_send_confirmed_by_user"] = True
                 dup["verification_method"] = "user_confirmed_manual_gmail_send"
                 dup["updated_at"] = updated_at
+        elif stage == "verified_sent":
+            stage_note = (
+                custom_notes
+                or f"Independently verified against Gmail Sent ({sent_message_id}) via exact PDF SHA-256 match on {sent_date}."
+            )
+            verified_fields = {
+                "status": "sent",
+                "draft_lifecycle_status": "sent",
+                "cloud_delivery_stage": "verified_sent",
+                "sent_message_id": sent_message_id,
+                "sent_thread_id": sent_thread_id,
+                "sent_at": sent_at,
+                "sent_date": sent_date,
+                "sent_verified_at": updated_at,
+                "verification_method": "gmail_sent_exact_attachments",
+                "sent_attachment_sha256": list(parsed_hashes),
+                "manual_send_confirmed_by_user": False,
+                "updated_at": updated_at,
+            }
+            target_log.update(verified_fields)
+            target_log["notes"] = stage_note
+            for dup in linked_dups:
+                dup.update(copy.deepcopy(verified_fields))
         else:
             stage_note = custom_notes or f"Cloud delivery stage updated to '{stage}' (unsent — not yet sent via Gmail)."
             target_log["status"] = "active"
@@ -659,6 +743,11 @@ def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
         "case_number": str(target_log.get("case_number") or ""),
         "service_date": str(target_log.get("service_date") or ""),
         "sent_date": str(target_log.get("sent_date") or ""),
+        "sent_message_id": str(target_log.get("sent_message_id") or ""),
+        "sent_thread_id": str(target_log.get("sent_thread_id") or ""),
+        "sent_at": str(target_log.get("sent_at") or ""),
+        "verification_method": str(target_log.get("verification_method") or ""),
+        "sent_attachment_sha256": list(target_log.get("sent_attachment_sha256") or []),
         "ledger_status": str(target_log.get("status") or ""),
         "duplicate_index_entries": [copy.deepcopy(row) for row in linked_dups],
         "draft_log_entries": [copy.deepcopy(target_log)],
@@ -719,7 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mark = subparsers.add_parser(
         "mark-delivery-status",
-        help="Update an existing recorded fee request between prepared/drafted/submitted and user-confirmed manual_sent.",
+        help="Update an existing recorded fee request between prepared/drafted/submitted, manual_sent, and verified_sent.",
     )
     p_mark.add_argument("--runtime-root", required=True)
     p_mark.add_argument("--draft-id", default="", help="Recorded draft_id to update.")
@@ -728,15 +817,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_mark.add_argument(
         "--stage",
         required=True,
-        choices=["prepared", "drafted", "submitted", "manual_sent"],
-        help="Explicit delivery stage (manual_sent requires --user-confirmed-sent).",
+        choices=["prepared", "drafted", "submitted", "manual_sent", "verified_sent"],
+        help="Explicit delivery stage (manual_sent requires --user-confirmed-sent; verified_sent requires exact Gmail proof).",
     )
     p_mark.add_argument(
         "--user-confirmed-sent",
         action="store_true",
         help="Required ONLY when the user explicitly confirms they manually sent the email through Gmail.",
     )
-    p_mark.add_argument("--sent-date", default="", help="Optional YYYY-MM-DD manual send date (defaults to today UTC).")
+    p_mark.add_argument("--sent-date", default="", help="Optional YYYY-MM-DD send date.")
+    p_mark.add_argument("--sent-message-id", default="", help="Gmail sent message ID (required for verified_sent).")
+    p_mark.add_argument("--sent-thread-id", default="", help="Gmail sent thread ID (required for verified_sent).")
+    p_mark.add_argument("--sent-at", default="", help="Timezone-aware ISO-8601 send timestamp (required for verified_sent).")
+    p_mark.add_argument("--verification-method", default="", help="Must be gmail_sent_exact_attachments for verified_sent.")
+    p_mark.add_argument(
+        "--sent-attachment-sha256",
+        action="append",
+        default=[],
+        help="SHA-256 hex digest(s) of verified sent attachment(s) (repeatable or comma-separated).",
+    )
     p_mark.add_argument("--notes", default="")
 
     return parser
