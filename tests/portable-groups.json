@@ -15,7 +15,9 @@
     "test_source_email_groups.py",
     "test_ocr_and_bootstrap.py",
     "test_gmail_draft_only_security.py",
-    "test_cloud_cli.py"
+    "test_cloud_cli.py",
+    "test_guard_command.py",
+    "test_windows_shared_hardening.py"
   ],
   "intake": [
     "test_intake_rules.py",
@@ -93,7 +95,9 @@
     "test_ocr_and_bootstrap.py",
     "test_gmail_draft_only_security.py",
     "test_integration_mount.py",
-    "test_cloud_cli.py"
+    "test_cloud_cli.py",
+    "test_guard_command.py",
+    "test_windows_shared_hardening.py"
   ],
   "full": [
     "test_public_candidate_smoke.py",
@@ -144,6 +148,8 @@
     "test_ocr_and_bootstrap.py",
     "test_gmail_draft_only_security.py",
     "test_integration_mount.py",
-    "test_cloud_cli.py"
+    "test_cloud_cli.py",
+    "test_guard_command.py",
+    "test_windows_shared_hardening.py"
   ]
 }

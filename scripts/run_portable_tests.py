@@ -37,6 +37,8 @@ PUBLIC_TEST_FILES = frozenset({
     'test_gmail_draft_only_security.py',
     'test_integration_mount.py',
     'test_cloud_cli.py',
+    'test_guard_command.py',
+    'test_windows_shared_hardening.py',
 })
 PUBLIC_EVALUATION_FILES = frozenset({'examples/source-quality-cases.json'})
 
@@ -105,6 +107,7 @@ def copy_portable_checkout(source: Path, target: Path) -> None:
         '.gitignore', '.python-version', '.node-version', 'pyproject.toml', 'uv.lock',
         'requirements.txt', 'README.md', 'CONTRIBUTING.md', 'LICENSE', 'SECURITY.md',
         'agent.md', 'APP_KNOWLEDGE.md', '.githooks/pre-commit',
+        '.agents/hooks.json', '.agents/hooks/guard_command.py',
         'config/email.example.json', 'config/profile.example.json', 'config/profiles.example.json',
         'config/gmail.example.json', 'config/google-photos.example.json', 'config/photo-defaults.example.json',
         'data/README.md', 'data/court-emails.example.json', 'data/known-destinations.example.json',
