@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "..\\.venv311\\Scripts\\python.exe hooks/guard_command.py",
+            "command": "..\\.venv311\\Scripts\\python.exe hooks/guard_command.py || py -3 hooks/guard_command.py || python3 hooks/guard_command.py || python hooks/guard_command.py",
             "timeout": 10
           }
         ]
