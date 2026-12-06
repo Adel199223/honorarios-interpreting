@@ -852,6 +852,24 @@ class CloudCliTests(unittest.TestCase):
         self.assertEqual(len(merged_dup), 1)
         self.assertEqual(merged_dup[0]["verification_method"], "gmail_sent_exact_attachments")
 
+        # verified_sent cannot be downgraded back to manual_sent
+        code_v_down, v_down = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--draft-id",
+                "r-synth-117",
+                "--stage",
+                "manual_sent",
+                "--user-confirmed-sent",
+                "--sent-date",
+                "2026-10-27",
+            ]
+        )
+        self.assertEqual(code_v_down, 2)
+        self.assertIn("independently verified", v_down["error"])
+
     def test_guard_command_hook_decisions_cross_platform(self) -> None:
         import importlib.util
 
@@ -866,6 +884,11 @@ class CloudCliTests(unittest.TestCase):
             "AGY_UNATTENDED=1 /opt/antigravity/bin/gmail --json mutate send-draft r-1",
             "$env:AGY_UNATTENDED='1'; gmail.exe mutate send-with-attachment --to a@example.test",
             "env VAR=1 gmail --legacy-mode=allowed reply m-1",
+            "env -u AGY_UNATTENDED gmail mutate send --to a@example.test",
+            "timeout 10 gmail mutate send --to a@example.test",
+            'bash -c "gmail mutate send --to a@example.test"',
+            'gmail mutate send --to a@example.test --subject "--help"',
+            "gmail mutate send --to a@example.test --subject -h",
             "gmail mutate forward m-1 a@example.test",
             "gmail mutate react --message m-1 --emoji hi",
             "gmail mutate trash m-1",

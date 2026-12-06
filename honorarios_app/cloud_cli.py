@@ -654,6 +654,10 @@ def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
                 raise IntakeError(
                     f"Fee request '{draft_id}' is already marked sent and cannot be downgraded to '{stage}'."
                 )
+            if stage == "manual_sent" and current_method == "gmail_sent_exact_attachments":
+                raise IntakeError(
+                    f"Fee request '{draft_id}' is already independently verified as sent and cannot be downgraded to 'manual_sent'."
+                )
             if stage == "verified_sent":
                 can_upgrade_manual = (
                     current_method == "user_confirmed_manual_gmail_send" or current_stage == "manual_sent"
