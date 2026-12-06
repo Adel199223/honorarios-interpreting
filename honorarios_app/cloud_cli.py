@@ -11,7 +11,7 @@ import mimetypes
 import secrets
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +22,11 @@ from scripts.generate_pdf import (
     load_json,
 )
 from scripts.prepare_honorarios import normalized_pdf_text, verify_pdf_text
+from scripts.request_identity import normalize_case_number
+from scripts.state_store import atomic_write_json
 
 from .ai_recovery import ai_status_payload
+from .backup import runtime_lock
 from .bootstrap_service import runtime_health_attestation
 from .runtime import runtime_path_overrides
 from .services import (
@@ -514,6 +517,156 @@ def cmd_record_cloud_op(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _next_strictly_newer_iso(*previous_stamps: Any) -> str:
+    floor = datetime.now(timezone.utc)
+    for raw in previous_stamps:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt >= floor:
+                floor = dt + timedelta(milliseconds=5)
+        except ValueError:
+            continue
+    return floor.isoformat()
+
+
+def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
+    paths = build_runtime_paths(args.runtime_root)
+    stage = str(args.stage or "").strip().lower()
+    if stage not in {"prepared", "drafted", "submitted", "manual_sent"}:
+        raise IntakeError(f"Unsupported delivery stage '{stage}'. Choose prepared, drafted, submitted, or manual_sent.")
+    user_confirmed_sent = bool(getattr(args, "user_confirmed_sent", False))
+    if stage == "manual_sent" and not user_confirmed_sent:
+        raise IntakeError(
+            "Refusing to mark a fee request as manually sent without explicit --user-confirmed-sent confirmation. "
+            "Never infer that an email was sent."
+        )
+    sent_date = str(getattr(args, "sent_date", "") or "").strip()
+    if stage == "manual_sent":
+        if sent_date:
+            try:
+                datetime.strptime(sent_date, "%Y-%m-%d")
+            except ValueError as exc:
+                raise IntakeError("--sent-date must be in YYYY-MM-DD format.") from exc
+        else:
+            sent_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    target_draft_id = str(getattr(args, "draft_id", "") or "").strip()
+    target_case = normalize_case_number(str(getattr(args, "case_number", "") or "").strip()) if getattr(args, "case_number", "") else ""
+    target_date = str(getattr(args, "service_date", "") or "").strip()
+    if not target_draft_id and not target_case:
+        raise IntakeError("Provide --draft-id or --case-number to identify the recorded fee request.")
+
+    with runtime_lock(paths.draft_log):
+        draft_log = read_json_list(paths.draft_log)
+        duplicate_index = read_json_list(paths.duplicate_index)
+
+        matches: list[dict[str, Any]] = []
+        for row in draft_log:
+            if not isinstance(row, dict):
+                continue
+            if target_draft_id:
+                if str(row.get("draft_id") or "").strip() == target_draft_id:
+                    matches.append(row)
+                continue
+            row_cases = {normalize_case_number(str(row.get("case_number") or ""))}
+            for child in row.get("underlying_requests") or []:
+                if isinstance(child, dict) and child.get("case_number"):
+                    row_cases.add(normalize_case_number(str(child.get("case_number") or "")))
+            if target_case not in row_cases:
+                continue
+            if target_date:
+                row_dates = {str(row.get("service_date") or "").strip()}
+                for child in row.get("underlying_requests") or []:
+                    if isinstance(child, dict) and child.get("service_date"):
+                        row_dates.add(str(child.get("service_date") or "").strip())
+                if target_date not in row_dates:
+                    continue
+            matches.append(row)
+
+        if not matches:
+            raise IntakeError("No matching recorded fee request was found in hydrated history.")
+        if len(matches) > 1:
+            ids = ", ".join(str(m.get("draft_id") or "") for m in matches)
+            raise IntakeError(
+                f"Multiple recorded fee requests match ({ids}). Pass --draft-id or --service-date to disambiguate."
+            )
+
+        target_log = matches[0]
+        draft_id = str(target_log.get("draft_id") or "").strip()
+        current_status = str(target_log.get("status") or "active").strip().lower()
+        if current_status in {"trashed", "superseded", "not_found", "archived"}:
+            raise IntakeError(f"Cannot update delivery stage for retired draft '{draft_id}' (status={current_status}).")
+        if current_status == "sent" and stage != "manual_sent":
+            raise IntakeError(
+                f"Fee request '{draft_id}' is already marked sent and cannot be downgraded to '{stage}'."
+            )
+
+        linked_dups = [row for row in duplicate_index if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id]
+        if not linked_dups:
+            raise IntakeError(f"No linked duplicate-index entries found for draft '{draft_id}'.")
+
+        updated_at = _next_strictly_newer_iso(
+            target_log.get("updated_at"),
+            target_log.get("drafted_at"),
+            *(row.get("updated_at") for row in linked_dups),
+        )
+        custom_notes = str(getattr(args, "notes", "") or "").strip()
+        if stage == "manual_sent":
+            stage_note = custom_notes or f"Manually sent via Gmail on {sent_date} — explicitly confirmed by user."
+            target_log["status"] = "sent"
+            target_log["sent_date"] = sent_date
+            target_log["draft_lifecycle_status"] = "sent"
+            target_log["cloud_delivery_stage"] = "manual_sent"
+            target_log["manual_send_confirmed_by_user"] = True
+            target_log["verification_method"] = "user_confirmed_manual_gmail_send"
+            target_log["notes"] = stage_note
+            target_log["updated_at"] = updated_at
+            for dup in linked_dups:
+                dup["status"] = "sent"
+                dup["sent_date"] = sent_date
+                dup["draft_lifecycle_status"] = "sent"
+                dup["cloud_delivery_stage"] = "manual_sent"
+                dup["manual_send_confirmed_by_user"] = True
+                dup["verification_method"] = "user_confirmed_manual_gmail_send"
+                dup["updated_at"] = updated_at
+        else:
+            stage_note = custom_notes or f"Cloud delivery stage updated to '{stage}' (unsent — not yet sent via Gmail)."
+            target_log["status"] = "active"
+            target_log["cloud_delivery_stage"] = stage
+            target_log["manual_send_confirmed_by_user"] = False
+            target_log["notes"] = stage_note
+            target_log["updated_at"] = updated_at
+            for dup in linked_dups:
+                dup["status"] = "drafted"
+                dup["cloud_delivery_stage"] = stage
+                dup["manual_send_confirmed_by_user"] = False
+                dup["updated_at"] = updated_at
+
+        atomic_write_json(paths.duplicate_index, duplicate_index)
+        atomic_write_json(paths.draft_log, draft_log)
+
+    return {
+        "status": "updated",
+        "cloud_delivery_stage": stage,
+        "user_confirmed_sent": bool(stage == "manual_sent" and user_confirmed_sent),
+        "draft_id": draft_id,
+        "message_id": str(target_log.get("message_id") or ""),
+        "case_number": str(target_log.get("case_number") or ""),
+        "service_date": str(target_log.get("service_date") or ""),
+        "sent_date": str(target_log.get("sent_date") or ""),
+        "ledger_status": str(target_log.get("status") or ""),
+        "duplicate_index_entries": [copy.deepcopy(row) for row in linked_dups],
+        "draft_log_entries": [copy.deepcopy(target_log)],
+        "draft_only": True,
+        "send_allowed": False,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Headless cloud operational CLI for LegalPDF Honorários.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -564,6 +717,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--thread-id", default="", help="Optional Gmail thread ID.")
     p_record.add_argument("--notes", default="")
 
+    p_mark = subparsers.add_parser(
+        "mark-delivery-status",
+        help="Update an existing recorded fee request between prepared/drafted/submitted and user-confirmed manual_sent.",
+    )
+    p_mark.add_argument("--runtime-root", required=True)
+    p_mark.add_argument("--draft-id", default="", help="Recorded draft_id to update.")
+    p_mark.add_argument("--case-number", default="", help="Recorded case_number to update.")
+    p_mark.add_argument("--service-date", default="", help="Optional YYYY-MM-DD service date to disambiguate.")
+    p_mark.add_argument(
+        "--stage",
+        required=True,
+        choices=["prepared", "drafted", "submitted", "manual_sent"],
+        help="Explicit delivery stage (manual_sent requires --user-confirmed-sent).",
+    )
+    p_mark.add_argument(
+        "--user-confirmed-sent",
+        action="store_true",
+        help="Required ONLY when the user explicitly confirms they manually sent the email through Gmail.",
+    )
+    p_mark.add_argument("--sent-date", default="", help="Optional YYYY-MM-DD manual send date (defaults to today UTC).")
+    p_mark.add_argument("--notes", default="")
+
     return parser
 
 
@@ -581,6 +756,8 @@ def main(argv: list[str] | None = None) -> int:
             result = cmd_prepare(args)
         elif args.command == "record-cloud-op":
             result = cmd_record_cloud_op(args)
+        elif args.command == "mark-delivery-status":
+            result = cmd_mark_delivery_status(args)
         else:
             raise IntakeError(f"Unknown command: {args.command}")
     except (IntakeError, OSError, ValueError) as exc:

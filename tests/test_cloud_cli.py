@@ -625,6 +625,110 @@ class CloudCliTests(unittest.TestCase):
         self.assertEqual(blocked["status"], "blocked")
         self.assertIn("untranslated English text", blocked["message"])
 
+    def test_mark_delivery_status_preserves_prepared_drafted_and_user_confirmed_sent(self) -> None:
+        intake_path = self._write_intake(
+            "manual_status_case",
+            {
+                "case_number": "116/26.0TSTXX",
+                "service_date": "2026-10-24",
+                "service_date_source": "user_confirmed",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                "payment_entity": "Example Court",
+                "service_entity": "Example Court",
+                "service_entity_type": "court",
+                "entities_differ": False,
+                "service_place": "Example Court",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-10-25",
+                "recipient_email": SYNTHETIC_COURT_EMAIL,
+            },
+        )
+        code_p, prep = _run_cli(["prepare", "--runtime-root", str(self.runtime_root), "--intake", str(intake_path)])
+        self.assertEqual(code_p, 0, prep)
+        code_r, rec = _run_cli(
+            [
+                "record-cloud-op",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--payload",
+                prep["handoffs"][0]["payload_path"],
+                "--delivery-stage",
+                "generated",
+            ]
+        )
+        self.assertEqual(code_r, 0, rec)
+        self.assertEqual(rec["cloud_delivery_stage"], "generated")
+
+        # 1) Transition prepared/generated -> drafted (stays unsent / active)
+        code_d, drafted = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--case-number",
+                "116/26.0TSTXX",
+                "--stage",
+                "drafted",
+            ]
+        )
+        self.assertEqual(code_d, 0, drafted)
+        self.assertEqual(drafted["cloud_delivery_stage"], "drafted")
+        self.assertEqual(drafted["ledger_status"], "active")
+        self.assertFalse(drafted["user_confirmed_sent"])
+
+        # 2) Refuses manual_sent without explicit --user-confirmed-sent
+        code_refused, refused = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--case-number",
+                "116/26.0TSTXX",
+                "--stage",
+                "manual_sent",
+            ]
+        )
+        self.assertEqual(code_refused, 2)
+        self.assertIn("--user-confirmed-sent", refused["error"])
+
+        # 3) Explicit user confirmation marks manual_sent + sent_date
+        code_s, sent = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--case-number",
+                "116/26.0TSTXX",
+                "--stage",
+                "manual_sent",
+                "--user-confirmed-sent",
+                "--sent-date",
+                "2026-10-26",
+            ]
+        )
+        self.assertEqual(code_s, 0, sent)
+        self.assertEqual(sent["cloud_delivery_stage"], "manual_sent")
+        self.assertEqual(sent["ledger_status"], "sent")
+        self.assertEqual(sent["sent_date"], "2026-10-26")
+        self.assertTrue(sent["user_confirmed_sent"])
+
+        # 4) Cannot downgrade sent back to drafted
+        code_down, down = _run_cli(
+            [
+                "mark-delivery-status",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--case-number",
+                "116/26.0TSTXX",
+                "--stage",
+                "drafted",
+            ]
+        )
+        self.assertEqual(code_down, 2)
+        self.assertIn("cannot be downgraded", down["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
