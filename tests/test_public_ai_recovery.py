@@ -466,6 +466,8 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
             'service_entity_type': {'type': 'choice', 'choice': 'gnr', 'confidence': 0.94, 'probabilities': {'gnr': 0.94}},
             'has_multiple_distinct_cases': {'type': 'noul', 'noul': 0.03, 'confidence': 0.97},
             'source_legibility': {'type': 'score', 'score': 1.85, 'confidence': 0.93},
+            'is_translation_payment_order': {'type': 'noul', 'noul': 0.02, 'confidence': 0.96},
+            'date_evidence_status': {'type': 'choice', 'choice': 'completed_service_date', 'confidence': 0.94, 'probabilities': {'completed_service_date': 0.94}},
         }
         interaction_payload = {
             'raw_visible_text': 'GUARDA NACIONAL REPUBLICANA\nProcesso 710/26.0TSTXX\nServiço de interpretação em 26/09/2026.',
@@ -584,6 +586,11 @@ class GeminiNeonAndDecisionsTests(unittest.TestCase):
                 })
             return ai.httpx.Response(200, json={
                 'answers': {
+                    'work_type': {'type': 'choice', 'choice': 'in_person_interpreting', 'confidence': 0.95},
+                    'is_already_handled_police_fee_form': {'type': 'noul', 'noul': 0.02, 'confidence': 0.97},
+                    'is_psp_pac_procedure': {'type': 'noul', 'noul': 0.02, 'confidence': 0.97},
+                    'is_translation_payment_order': {'type': 'noul', 'noul': 0.02, 'confidence': 0.97},
+                    'date_evidence_status': {'type': 'choice', 'choice': 'completed_service_date', 'confidence': 0.95},
                     'foreground_scope_clear': {'type': 'noul', 'noul': 0.12, 'confidence': 0.88},
                     'source_legibility': {'type': 'score', 'score': 0.55, 'confidence': 0.82},
                 },
@@ -1291,7 +1298,9 @@ class Phase2ChallengeSuiteTests(unittest.TestCase):
         }
         ai._corroborate_with_decisions(normalized, decisions)
         codes = {flag['code'] for flag in decisions['flags']}
-        self.assertEqual(normalized['fields']['service_entity_type'], 'ministerio_publico')
+        self.assertEqual(decisions.get('suggested_service_entity_type'), 'ministerio_publico')
+        self.assertNotIn('service_entity_type', normalized['fields'])
+        self.assertIn('decisions_entity_type_suggested', codes)
         self.assertTrue({
             'possible_police_fee_form',
             'possible_psp_pac',
@@ -1332,7 +1341,14 @@ class Phase2ChallengeSuiteTests(unittest.TestCase):
                 if dec_attempt['count'] == 1:
                     return ai.httpx.Response(503, text='transient overload')
                 return ai.httpx.Response(200, json={
-                    'answers': {'is_translation_payment_order': {'noul': 0.92, 'confidence': 0.91}},
+                    'answers': {
+                        'work_type': {'choice': 'written_translation_only', 'confidence': 0.92},
+                        'is_already_handled_police_fee_form': {'noul': 0.02, 'confidence': 0.96},
+                        'is_psp_pac_procedure': {'noul': 0.02, 'confidence': 0.96},
+                        'foreground_scope_clear': {'noul': 0.95, 'confidence': 0.95},
+                        'is_translation_payment_order': {'noul': 0.92, 'confidence': 0.91},
+                        'date_evidence_status': {'choice': 'document_issue_date_only', 'confidence': 0.90},
+                    },
                     'usage': {'total_input_tokens': 88, 'total_output_tokens': 0, 'total_tokens': 88},
                 })
             raise AssertionError(f'Interactions vision URL should be bypassed, got: {request.url}')
@@ -1368,7 +1384,14 @@ class Phase2ChallengeSuiteTests(unittest.TestCase):
             if str(request.url) == ai.GEMINI_INTERACTIONS_URL:
                 return ai.httpx.Response(500, json={'error': {'message': 'internal error'}})
             return ai.httpx.Response(200, json={
-                'answers': {'date_evidence_status': {'choice': 'document_issue_date_only', 'confidence': 0.90}},
+                'answers': {
+                    'work_type': {'choice': 'in_person_interpreting', 'confidence': 0.95},
+                    'is_already_handled_police_fee_form': {'noul': 0.02, 'confidence': 0.96},
+                    'is_psp_pac_procedure': {'noul': 0.02, 'confidence': 0.96},
+                    'foreground_scope_clear': {'noul': 0.95, 'confidence': 0.95},
+                    'is_translation_payment_order': {'noul': 0.02, 'confidence': 0.96},
+                    'date_evidence_status': {'choice': 'document_issue_date_only', 'confidence': 0.90},
+                },
                 'usage': {'total_input_tokens': 40, 'total_output_tokens': 0, 'total_tokens': 40},
             })
 
@@ -1391,6 +1414,165 @@ class Phase2ChallengeSuiteTests(unittest.TestCase):
         self.assertEqual(ocr_res['decisions']['status'], 'ok')
         self.assertIn(ai.GEMINI_DECISIONS_URL, [url for url, _b in post_ocr_urls])
         self.assertNotIn('gemini-4-neon', json.dumps(ocr_res))
+
+    def test_13_decisions_safety_partial_uncertain_entity_and_clean_summons_preservation(self):
+        from honorarios_app.source_evidence import build_source_attention
+
+        orig_client = ai.httpx.Client
+        clean_pdf_text = (
+            'Tribunal Judicial da Comarca de Teste\nProcesso 888/26.0TSTXX\n'
+            'Notificação de nomeação de intérprete para diligência presencial realizada em 2026-05-12.\n'
+            'Comparecimento confirmado nos presentes autos judiciais sem tradução escrita adicional.'
+            ' ' * 40
+        )
+
+        # 1. Partial Decisions response on clean digital PDF MUST NOT return status='ok' on fast path
+        #    and falls through to full AI recovery + emits decisions_incomplete_safety_checks!
+        seen_urls: list[str] = []
+
+        def partial_handler(request: ai.httpx.Request) -> ai.httpx.Response:
+            seen_urls.append(str(request.url))
+            if str(request.url) == ai.GEMINI_DECISIONS_URL:
+                return ai.httpx.Response(
+                    200,
+                    json={
+                        'answers': {'work_type': {'choice': 'in_person_interpreting', 'confidence': 0.96}},
+                        'usage': {'total_input_tokens': 30, 'total_tokens': 30},
+                    },
+                )
+            return ai.httpx.Response(
+                200,
+                json={
+                    'id': 'v1_partial_fallback',
+                    'status': 'completed',
+                    'steps': [
+                        {
+                            'type': 'model_output',
+                            'content': [
+                                {
+                                    'type': 'text',
+                                    'text': json.dumps(
+                                        {
+                                            'raw_visible_text': clean_pdf_text,
+                                            'case_numbers': ['888/26.0TSTXX'],
+                                            'fields': {
+                                                'case_number': '888/26.0TSTXX',
+                                                'raw_case_number': '888/26.0TSTXX',
+                                                'service_date': '2026-05-12',
+                                                'service_entity': 'Tribunal Judicial',
+                                                'service_entity_type': 'court',
+                                            },
+                                        }
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+
+        with patch.dict(ai.os.environ, {'GEMINI_API_KEY': self.fake_gemini_key}, clear=True), \
+             patch.object(ai.httpx, 'Client', side_effect=lambda **kw: orig_client(transport=ai.httpx.MockTransport(partial_handler), **kw)):
+            partial_res = ai.recover_source_with_ai(
+                filename='digital_partial.pdf',
+                content_type='application/pdf',
+                content=b'%PDF-1.4\n%%EOF\n',
+                source_kind='notification_pdf',
+                deterministic_text=clean_pdf_text,
+                mode='auto',
+                config_path=self.paths.ai_config,
+            )
+
+        self.assertIn(ai.GEMINI_INTERACTIONS_URL, seen_urls)
+        self.assertEqual(partial_res['decisions']['status'], 'partial')
+        self.assertIn('is_already_handled_police_fee_form', partial_res['decisions']['missing_critical_questions'])
+        self.assertIn('decisions_incomplete_safety_checks', {f['code'] for f in partial_res['decisions']['flags']})
+
+        # 2. Decisions service_entity_type cannot silently mutate fields without flagging review, and uncertainty blocks 'ready'
+        uncertain_norm = {'fields': {}, 'case_numbers': ['889/26.0TSTXX'], 'source_scope': 'clear', 'warnings': []}
+        uncertain_decisions = {
+            'status': 'ok',
+            'answers': {
+                'work_type': {'type': 'choice', 'choice': 'in_person_interpreting', 'confidence': 0.58},
+                'is_already_handled_police_fee_form': {'type': 'noul', 'noul': 0.55, 'confidence': 0.55},
+                'is_psp_pac_procedure': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
+                'foreground_scope_clear': {'type': 'noul', 'noul': 0.95, 'confidence': 0.95},
+                'service_entity_type': {'type': 'choice', 'choice': 'gnr', 'confidence': 0.90},
+                'has_multiple_distinct_cases': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
+                'source_legibility': {'type': 'score', 'score': 1.9, 'confidence': 0.95},
+                'is_translation_payment_order': {'type': 'noul', 'noul': 0.50, 'confidence': 0.50},
+                'date_evidence_status': {'type': 'choice', 'choice': 'future_scheduled_appointment', 'confidence': 0.72},
+            },
+        }
+        ai._corroborate_with_decisions(uncertain_norm, uncertain_decisions)
+        u_codes = {f['code'] for f in uncertain_decisions['flags']}
+        self.assertNotIn('service_entity_type', uncertain_norm['fields'])
+        self.assertEqual(uncertain_decisions['suggested_service_entity_type'], 'gnr')
+        self.assertTrue({
+            'uncertain_work_type',
+            'uncertain_police_fee_form',
+            'uncertain_translation_payment_order',
+            'decisions_entity_type_suggested',
+            'date_future_appointment',
+        }.issubset(u_codes))
+
+        att_uncertain = build_source_attention(
+            candidate={
+                'case_number': '889/26.0TSTXX',
+                'service_date': '2026-05-12',
+                'service_date_source': 'user_confirmed',
+                'payment_entity': 'Example Court',
+                'service_entity': 'Example Court',
+                'service_entity_type': 'court',
+                'service_place': 'Example Court',
+                'recipient_email': 'court@example.test',
+            },
+            review={'status': 'ready', 'questions': []},
+            ai_recovery={'status': 'ok', 'decisions': uncertain_decisions},
+            profile_decision={},
+            profile_proposal={},
+            field_evidence=[],
+            warnings=[],
+        )
+        self.assertEqual(att_uncertain['status'], 'review')
+
+        # 3. High-confidence clean interpreting summons produces ZERO Decisions flags and stays 'ready'
+        clean_norm = {'fields': {'service_entity_type': 'court'}, 'case_numbers': ['890/26.0TSTXX'], 'source_scope': 'clear', 'warnings': []}
+        clean_decisions = {
+            'status': 'ok',
+            'answers': {
+                'work_type': {'type': 'choice', 'choice': 'in_person_interpreting', 'confidence': 0.96},
+                'is_already_handled_police_fee_form': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
+                'is_psp_pac_procedure': {'type': 'noul', 'noul': 0.01, 'confidence': 0.99},
+                'foreground_scope_clear': {'type': 'noul', 'noul': 0.97, 'confidence': 0.97},
+                'service_entity_type': {'type': 'choice', 'choice': 'court', 'confidence': 0.95},
+                'has_multiple_distinct_cases': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
+                'source_legibility': {'type': 'score', 'score': 2.0, 'confidence': 0.97},
+                'is_translation_payment_order': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
+                'date_evidence_status': {'type': 'choice', 'choice': 'completed_service_date', 'confidence': 0.96},
+            },
+        }
+        ai._corroborate_with_decisions(clean_norm, clean_decisions)
+        self.assertEqual(clean_decisions['flags'], [])
+        att_clean = build_source_attention(
+            candidate={
+                'case_number': '890/26.0TSTXX',
+                'service_date': '2026-05-12',
+                'service_date_source': 'user_confirmed',
+                'payment_entity': 'Example Court',
+                'service_entity': 'Example Court',
+                'service_entity_type': 'court',
+                'service_place': 'Example Court',
+                'recipient_email': 'court@example.test',
+            },
+            review={'status': 'ready', 'questions': []},
+            ai_recovery={'status': 'ok', 'decisions': clean_decisions},
+            profile_decision={},
+            profile_proposal={},
+            field_evidence=[],
+            warnings=[],
+        )
+        self.assertEqual(att_clean['status'], 'ready')
 
 
 if __name__ == '__main__':

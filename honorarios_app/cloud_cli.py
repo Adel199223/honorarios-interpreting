@@ -21,6 +21,7 @@ from scripts.generate_pdf import (
     CANONICAL_TEMPLATE_VERSION,
     IntakeError,
     build_rendered_request,
+    find_duplicate_record,
     load_json,
 )
 from scripts.prepare_honorarios import normalized_pdf_text, verify_pdf_text
@@ -307,10 +308,31 @@ def _normalize_grouping_args(raw_grouping: str) -> tuple[str, bool]:
 
 def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
     paths = build_runtime_paths(args.runtime_root)
-    intake_paths = [Path(item).expanduser().resolve() for item in args.intake]
+    raw_intake_paths = [Path(item).expanduser().resolve() for item in (args.intake or [])]
+    if not raw_intake_paths:
+        raise IntakeError("At least one --intake JSON path is required.")
+    seen_intake_paths: set[Path] = set()
+    duplicate_intake_paths: list[str] = []
+    for path in raw_intake_paths:
+        if path in seen_intake_paths:
+            duplicate_intake_paths.append(str(path))
+        seen_intake_paths.add(path)
+    if duplicate_intake_paths:
+        raise IntakeError(
+            f"Duplicate --intake path provided in prepare arguments: {', '.join(duplicate_intake_paths)}"
+        )
+    intake_paths = raw_intake_paths
     intakes = [load_json(path) for path in intake_paths]
     email_grouping, packet_mode = _normalize_grouping_args(args.email_grouping)
     correction_reason = str(args.correction_reason or "").strip()
+    duplicate_reason = str(getattr(args, "duplicate_reason", "") or "").strip() or correction_reason
+    if bool(args.allow_duplicate) and not duplicate_reason:
+        has_duplicate = any(find_duplicate_record(intake, paths.duplicate_index) is not None for intake in intakes)
+        if has_duplicate:
+            raise IntakeError(
+                "Audit reason required when overriding duplicate protection with --allow-duplicate. "
+                "Pass --duplicate-reason (or --correction-reason) with a short explanation."
+            )
 
     preflight = preflight_intakes(
         intakes,
@@ -415,6 +437,7 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
         "prepared_review": prepared_review,
         "email_grouping": email_grouping,
         "packet_mode": packet_mode,
+        "duplicate_override_reason": duplicate_reason if bool(args.allow_duplicate) else "",
         "items": verified_items,
         "handoffs": handoffs,
         "draft_only": True,
@@ -483,8 +506,6 @@ def cmd_record_cloud_op(args: argparse.Namespace) -> dict[str, Any]:
     message_id = str(args.message_id or "").strip() or f"cloud-msg-{payload_sha[:12]}"
     notes = str(args.notes or "").strip() or f"Prepared and recorded via LegalPDF Honorários Cloud CLI. Cloud stage: {stage} (unsent)."
 
-    before_dup_len = len(read_json_list(paths.duplicate_index))
-    before_log_len = len(read_json_list(paths.draft_log))
     record_result = record_draft(
         {
             "payload": str(payload_path),
@@ -502,10 +523,40 @@ def cmd_record_cloud_op(args: argparse.Namespace) -> dict[str, Any]:
         require_handoff_reviewed_for_prepared_payload=True,
         _trusted_prepared_recovery=prepared_review,
     )
-    after_dup = read_json_list(paths.duplicate_index)
-    after_log = read_json_list(paths.draft_log)
-    new_dup_entries = after_dup[before_dup_len:] if len(after_dup) >= before_dup_len else after_dup
-    new_log_entries = after_log[before_log_len:] if len(after_log) >= before_log_len else after_log
+    payload_obj: dict[str, Any] = {}
+    try:
+        loaded_p = json.loads(payload_path.read_text(encoding="utf-8"))
+        if isinstance(loaded_p, dict):
+            payload_obj = loaded_p
+    except (OSError, json.JSONDecodeError):
+        payload_obj = {}
+    create_args_obj = payload_obj.get("gmail_create_draft_args") if isinstance(payload_obj.get("gmail_create_draft_args"), dict) else {}
+    payload_subject = str(create_args_obj.get("subject") or payload_obj.get("subject") or "").strip()
+
+    with runtime_lock(paths.draft_log):
+        all_dup = read_json_list(paths.duplicate_index)
+        all_log = read_json_list(paths.draft_log)
+        dup_changed = False
+        log_changed = False
+        for row in all_dup:
+            if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id:
+                if row.get("cloud_delivery_stage") != stage:
+                    row["cloud_delivery_stage"] = stage
+                    dup_changed = True
+        for row in all_log:
+            if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id:
+                if row.get("cloud_delivery_stage") != stage:
+                    row["cloud_delivery_stage"] = stage
+                    log_changed = True
+                if payload_subject and not str(row.get("subject") or "").strip():
+                    row["subject"] = payload_subject
+                    log_changed = True
+        if dup_changed:
+            atomic_write_json(paths.duplicate_index, all_dup)
+        if log_changed:
+            atomic_write_json(paths.draft_log, all_log)
+        new_dup_entries = [row for row in all_dup if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id]
+        new_log_entries = [row for row in all_log if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id]
     return {
         "status": "recorded",
         "cloud_delivery_stage": stage,
@@ -644,36 +695,81 @@ def cmd_mark_delivery_status(args: argparse.Namespace) -> dict[str, Any]:
 
         target_log = matches[0]
         draft_id = str(target_log.get("draft_id") or "").strip()
-        current_status = str(target_log.get("status") or "active").strip().lower()
-        current_method = str(target_log.get("verification_method") or "").strip()
-        current_stage = str(target_log.get("cloud_delivery_stage") or "").strip().lower()
-        if current_status in {"trashed", "superseded", "not_found", "archived"}:
-            raise IntakeError(f"Cannot update delivery stage for retired draft '{draft_id}' (status={current_status}).")
-        if current_status == "sent":
+        linked_dups = [row for row in duplicate_index if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id]
+        if not linked_dups:
+            raise IntakeError(f"No linked duplicate-index entries found for draft '{draft_id}'.")
+
+        all_records: list[dict[str, Any]] = [target_log, *linked_dups]
+        retired_statuses = {
+            str(r.get("status") or "active").strip().lower()
+            for r in all_records
+            if str(r.get("status") or "active").strip().lower() in {"trashed", "superseded", "not_found", "archived"}
+        }
+        if retired_statuses:
+            raise IntakeError(
+                f"Cannot update delivery stage for retired draft '{draft_id}' (status={', '.join(sorted(retired_statuses))})."
+            )
+
+        any_verified_sent = any(
+            str(r.get("verification_method") or "").strip() == "gmail_sent_exact_attachments"
+            or str(r.get("cloud_delivery_stage") or "").strip().lower() == "verified_sent"
+            for r in all_records
+        )
+        any_sent = any(str(r.get("status") or "active").strip().lower() == "sent" for r in all_records)
+        if any_verified_sent:
             if stage in {"prepared", "drafted", "submitted"}:
                 raise IntakeError(
                     f"Fee request '{draft_id}' is already marked sent and cannot be downgraded to '{stage}'."
                 )
-            if stage == "manual_sent" and current_method == "gmail_sent_exact_attachments":
+            if stage == "manual_sent":
                 raise IntakeError(
                     f"Fee request '{draft_id}' is already independently verified as sent and cannot be downgraded to 'manual_sent'."
                 )
             if stage == "verified_sent":
-                can_upgrade_manual = (
-                    current_method == "user_confirmed_manual_gmail_send" or current_stage == "manual_sent"
-                )
-                same_verified = (
-                    current_method == "gmail_sent_exact_attachments"
-                    and str(target_log.get("sent_message_id") or "").strip() == sent_message_id
-                )
-                if not can_upgrade_manual and not same_verified:
+                existing_msgs = {str(r.get("sent_message_id") or "").strip() for r in all_records if str(r.get("sent_message_id") or "").strip()}
+                existing_hashes_sets = {
+                    tuple(sorted(str(h or "").strip().lower() for h in (r.get("sent_attachment_sha256") or []) if str(h or "").strip()))
+                    for r in all_records
+                    if isinstance(r.get("sent_attachment_sha256"), list) and r.get("sent_attachment_sha256")
+                }
+                if (existing_msgs and existing_msgs != {sent_message_id}) or (
+                    existing_hashes_sets and existing_hashes_sets != {tuple(parsed_hashes)}
+                ):
                     raise IntakeError(
                         f"Fee request '{draft_id}' already has conflicting verified sent evidence."
                     )
+        elif any_sent:
+            if stage in {"prepared", "drafted", "submitted"}:
+                raise IntakeError(
+                    f"Fee request '{draft_id}' is already marked sent and cannot be downgraded to '{stage}'."
+                )
 
-        linked_dups = [row for row in duplicate_index if isinstance(row, dict) and str(row.get("draft_id") or "").strip() == draft_id]
-        if not linked_dups:
-            raise IntakeError(f"No linked duplicate-index entries found for draft '{draft_id}'.")
+        if stage == "verified_sent":
+            # Verify caller-supplied --sent-attachment-sha256 against trusted recorded artifact hashes on this draft
+            trusted_hashes: set[str] = set()
+            for r in all_records:
+                direct_sha = str(r.get("pdf_sha256") or "").strip().lower()
+                if _SHA256_RE.fullmatch(direct_sha):
+                    trusted_hashes.add(direct_sha)
+                att_map = r.get("attachment_sha256")
+                if isinstance(att_map, dict):
+                    for hv in att_map.values():
+                        hs = str(hv or "").strip().lower()
+                        if _SHA256_RE.fullmatch(hs):
+                            trusted_hashes.add(hs)
+                for sub_req in r.get("underlying_requests") or []:
+                    if isinstance(sub_req, dict):
+                        sub_sha = str(sub_req.get("pdf_sha256") or "").strip().lower()
+                        if _SHA256_RE.fullmatch(sub_sha):
+                            trusted_hashes.add(sub_sha)
+            if not trusted_hashes:
+                raise IntakeError(
+                    f"Cannot mark '{draft_id}' as verified_sent without trusted recorded attachment SHA-256 hashes on the ledger record."
+                )
+            if not trusted_hashes.issubset(set(parsed_hashes)):
+                raise IntakeError(
+                    f"Provided --sent-attachment-sha256 does not match recorded PDF SHA-256 hash(es) for draft '{draft_id}'."
+                )
 
         updated_at = _next_strictly_newer_iso(
             target_log.get("updated_at"),
@@ -784,7 +880,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prepare = subparsers.add_parser("prepare", help="Preflight, generate canonical PDF(s), and build draft handoff.")
     p_prepare.add_argument("--runtime-root", required=True)
-    p_prepare.add_argument("--intake", nargs="+", required=True, help="One or more intake JSON paths.")
+    p_prepare.add_argument(
+        "--intake",
+        action="extend",
+        nargs="+",
+        required=True,
+        help="One or more intake JSON paths (space-separated or repeated).",
+    )
     p_prepare.add_argument(
         "--email-grouping",
         default="individual",
@@ -793,6 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prepare.add_argument("--allow-duplicate", action="store_true")
     p_prepare.add_argument("--allow-existing-draft", action="store_true")
     p_prepare.add_argument("--correction-reason", default="")
+    p_prepare.add_argument("--duplicate-reason", default="")
     p_prepare.add_argument("--render-previews", action="store_true")
 
     p_record = subparsers.add_parser("record-cloud-op", help="Record a cloud-prepared fee request in local ledgers.")

@@ -1522,6 +1522,16 @@ def _sanitize_decision_answers(raw_answers: Any) -> dict[str, dict[str, Any]]:
     return sanitized
 
 
+CRITICAL_DECISION_KEYS: tuple[str, ...] = (
+    "work_type",
+    "is_already_handled_police_fee_form",
+    "is_psp_pac_procedure",
+    "is_translation_payment_order",
+    "date_evidence_status",
+    "foreground_scope_clear",
+)
+
+
 def _corroborate_with_decisions(normalized: dict[str, Any], decisions: dict[str, Any]) -> None:
     answers = decisions.get("answers") if isinstance(decisions, dict) else {}
     if not isinstance(answers, dict) or not answers:
@@ -1529,57 +1539,104 @@ def _corroborate_with_decisions(normalized: dict[str, Any], decisions: dict[str,
     flags: list[dict[str, Any]] = []
     warnings: list[str] = []
 
+    missing_critical = [key for key in CRITICAL_DECISION_KEYS if key not in answers]
+    if missing_critical:
+        decisions["missing_critical_questions"] = missing_critical
+
     police_form = answers.get("is_already_handled_police_fee_form")
-    if isinstance(police_form, dict) and (police_form.get("noul") or 0) >= 0.80 and (police_form.get("confidence") or 0) >= 0.80:
-        detail = (
-            f"Decisions API calibrated this document as a likely already-handled police fee form "
-            f"(p={police_form['noul']:.2f}, conf={police_form['confidence']:.2f}). Skip if confirmed; do not duplicate."
-        )
-        flags.append({
-            "code": "possible_police_fee_form",
-            "title": "Possible already-handled police fee form",
-            "detail": detail,
-            "probability": police_form["noul"],
-            "confidence": police_form["confidence"],
-        })
-        warnings.append(detail)
+    if isinstance(police_form, dict):
+        pf_noul = police_form.get("noul")
+        pf_conf = police_form.get("confidence") or 0
+        if (pf_noul or 0) >= 0.80 and pf_conf >= 0.80:
+            detail = (
+                f"Decisions API calibrated this document as a likely already-handled police fee form "
+                f"(p={pf_noul:.2f}, conf={pf_conf:.2f}). Skip if confirmed; do not duplicate."
+            )
+            flags.append({
+                "code": "possible_police_fee_form",
+                "title": "Possible already-handled police fee form",
+                "detail": detail,
+                "probability": pf_noul,
+                "confidence": pf_conf,
+            })
+            warnings.append(detail)
+        elif pf_noul is not None and (0.35 <= pf_noul < 0.80 or (pf_noul >= 0.80 and pf_conf < 0.80)):
+            detail = (
+                f"Decisions API was uncertain whether this document is an already-handled police fee form "
+                f"(p={pf_noul:.2f}, conf={pf_conf:.2f}). Confirm before billing."
+            )
+            flags.append({
+                "code": "uncertain_police_fee_form",
+                "title": "Uncertain police fee-form check",
+                "detail": detail,
+                "probability": pf_noul,
+                "confidence": pf_conf,
+            })
+            warnings.append(detail)
 
     psp_pac = answers.get("is_psp_pac_procedure")
-    if isinstance(psp_pac, dict) and (psp_pac.get("noul") or 0) >= 0.80 and (psp_pac.get("confidence") or 0) >= 0.80:
-        detail = (
-            f"Decisions API calibrated a likely PSP PAC administrative procedure "
-            f"(p={psp_pac['noul']:.2f}, conf={psp_pac['confidence']:.2f}). PSP PAC procedures are excluded unless separated."
-        )
-        flags.append({
-            "code": "possible_psp_pac",
-            "title": "Possible PSP PAC exclusion",
-            "detail": detail,
-            "probability": psp_pac["noul"],
-            "confidence": psp_pac["confidence"],
-        })
-        warnings.append(detail)
+    if isinstance(psp_pac, dict):
+        pac_noul = psp_pac.get("noul")
+        pac_conf = psp_pac.get("confidence") or 0
+        if (pac_noul or 0) >= 0.80 and pac_conf >= 0.80:
+            detail = (
+                f"Decisions API calibrated a likely PSP PAC administrative procedure "
+                f"(p={pac_noul:.2f}, conf={pac_conf:.2f}). PSP PAC procedures are excluded unless separated."
+            )
+            flags.append({
+                "code": "possible_psp_pac",
+                "title": "Possible PSP PAC exclusion",
+                "detail": detail,
+                "probability": pac_noul,
+                "confidence": pac_conf,
+            })
+            warnings.append(detail)
+        elif pac_noul is not None and (0.35 <= pac_noul < 0.80 or (pac_noul >= 0.80 and pac_conf < 0.80)):
+            detail = (
+                f"Decisions API was uncertain whether this is an excluded PSP PAC procedure "
+                f"(p={pac_noul:.2f}, conf={pac_conf:.2f}). Confirm before billing."
+            )
+            flags.append({
+                "code": "uncertain_psp_pac",
+                "title": "Uncertain PSP PAC exclusion check",
+                "detail": detail,
+                "probability": pac_noul,
+                "confidence": pac_conf,
+            })
+            warnings.append(detail)
 
     work_type = answers.get("work_type")
-    if isinstance(work_type, dict) and (work_type.get("confidence") or 0) >= 0.80:
+    if isinstance(work_type, dict):
         choice = work_type.get("choice")
-        if choice == "written_translation_only":
-            detail = f"Decisions API classified written translation only (conf={work_type['confidence']:.2f}). Check before billing interpreting."
+        wt_conf = work_type.get("confidence") or 0
+        if choice == "written_translation_only" and wt_conf >= 0.60:
+            detail = f"Decisions API classified written translation only (conf={wt_conf:.2f}). Check before billing interpreting."
             flags.append({
                 "code": "possible_written_translation",
                 "title": "Possible written translation notice",
                 "detail": detail,
-                "probability": work_type["confidence"],
-                "confidence": work_type["confidence"],
+                "probability": wt_conf,
+                "confidence": wt_conf,
             })
             warnings.append(detail)
-        elif choice == "mixed_interpreting_and_translation":
-            detail = f"Decisions API detected mixed interpreting + written translation cues (conf={work_type['confidence']:.2f}). Bill interpreting only."
+        elif choice == "mixed_interpreting_and_translation" and wt_conf >= 0.60:
+            detail = f"Decisions API detected mixed interpreting + written translation cues (conf={wt_conf:.2f}). Bill interpreting only."
             flags.append({
                 "code": "possible_mixed_work",
                 "title": "Mixed interpreting and translation cues",
                 "detail": detail,
-                "probability": work_type["confidence"],
-                "confidence": work_type["confidence"],
+                "probability": wt_conf,
+                "confidence": wt_conf,
+            })
+            warnings.append(detail)
+        elif choice == "unclear" or (choice == "in_person_interpreting" and wt_conf < 0.70):
+            detail = f"Decisions API reported uncertain work-type classification ({choice}, conf={wt_conf:.2f}). Confirm interpreting vs written translation."
+            flags.append({
+                "code": "uncertain_work_type",
+                "title": "Uncertain work type",
+                "detail": detail,
+                "probability": wt_conf,
+                "confidence": wt_conf,
             })
             warnings.append(detail)
 
@@ -1619,27 +1676,52 @@ def _corroborate_with_decisions(normalized: dict[str, Any], decisions: dict[str,
         warnings.append(detail)
 
     entity_answer = answers.get("service_entity_type")
-    if isinstance(entity_answer, dict) and (entity_answer.get("confidence") or 0) >= 0.80:
+    if isinstance(entity_answer, dict):
         decided_entity = str(entity_answer.get("choice") or "").strip().lower()
-        if decided_entity in {"court", "ministerio_publico", "gnr", "psp", "police"}:
-            fields = normalized.setdefault("fields", {})
-            if isinstance(fields, dict):
-                current_entity = str(fields.get("service_entity_type") or "").strip().lower()
-                if not current_entity or current_entity == "other":
-                    fields["service_entity_type"] = decided_entity
-                elif current_entity != decided_entity:
-                    detail = (
-                        f"Decisions API calibrated service entity type as '{decided_entity}' "
-                        f"(conf={entity_answer['confidence']:.2f}) versus extracted '{current_entity}'. Verify the hosting authority."
-                    )
-                    flags.append({
-                        "code": "decisions_entity_type_mismatch",
-                        "title": "Agency classification differs",
-                        "detail": detail,
-                        "probability": entity_answer["confidence"],
-                        "confidence": entity_answer["confidence"],
-                    })
-                    warnings.append(detail)
+        ent_conf = entity_answer.get("confidence") or 0
+        fields = normalized.setdefault("fields", {})
+        current_entity = str(fields.get("service_entity_type") or "").strip().lower() if isinstance(fields, dict) else ""
+        if decided_entity in {"court", "ministerio_publico", "gnr", "psp", "police", "other"}:
+            decisions["suggested_service_entity_type"] = decided_entity
+            if decided_entity == "other" or ent_conf < 0.70:
+                detail = (
+                    f"Decisions API reported uncertain hosting authority '{decided_entity}' "
+                    f"(conf={ent_conf:.2f}). Confirm service entity before preparing PDF."
+                )
+                flags.append({
+                    "code": "uncertain_service_entity_type",
+                    "title": "Uncertain agency classification",
+                    "detail": detail,
+                    "probability": ent_conf,
+                    "confidence": ent_conf,
+                })
+                warnings.append(detail)
+            elif current_entity and current_entity != "other" and current_entity != decided_entity:
+                detail = (
+                    f"Decisions API calibrated service entity type as '{decided_entity}' "
+                    f"(conf={ent_conf:.2f}) versus extracted '{current_entity}'. Verify the hosting authority."
+                )
+                flags.append({
+                    "code": "decisions_entity_type_mismatch",
+                    "title": "Agency classification differs",
+                    "detail": detail,
+                    "probability": ent_conf,
+                    "confidence": ent_conf,
+                })
+                warnings.append(detail)
+            elif (not current_entity or current_entity == "other") and decided_entity != "court":
+                detail = (
+                    f"Decisions API suggested non-court service entity type '{decided_entity}' "
+                    f"(conf={ent_conf:.2f}); review hosting authority before applying."
+                )
+                flags.append({
+                    "code": "decisions_entity_type_suggested",
+                    "title": "Review suggested agency classification",
+                    "detail": detail,
+                    "probability": ent_conf,
+                    "confidence": ent_conf,
+                })
+                warnings.append(detail)
 
     multi_cases = answers.get("has_multiple_distinct_cases")
     if isinstance(multi_cases, dict) and (multi_cases.get("noul") or 0) >= 0.80 and (multi_cases.get("confidence") or 0) >= 0.80:
@@ -1659,35 +1741,76 @@ def _corroborate_with_decisions(normalized: dict[str, Any], decisions: dict[str,
             warnings.append(detail)
 
     translation_order = answers.get("is_translation_payment_order")
-    if isinstance(translation_order, dict) and (translation_order.get("noul") or 0) >= 0.80 and (translation_order.get("confidence") or 0) >= 0.80:
-        detail = (
-            f"Decisions API calibrated a likely written-translation payment notice "
-            f"(p={translation_order['noul']:.2f}, conf={translation_order['confidence']:.2f}). Confirm before preparing an interpreting claim."
-        )
-        flags.append({
-            "code": "possible_translation_payment_order",
-            "title": "Possible written-translation payment notice",
-            "detail": detail,
-            "probability": translation_order["noul"],
-            "confidence": translation_order["confidence"],
-        })
-        warnings.append(detail)
+    if isinstance(translation_order, dict):
+        to_noul = translation_order.get("noul")
+        to_conf = translation_order.get("confidence") or 0
+        if (to_noul or 0) >= 0.80 and to_conf >= 0.80:
+            detail = (
+                f"Decisions API calibrated a likely written-translation payment notice "
+                f"(p={to_noul:.2f}, conf={to_conf:.2f}). Confirm before preparing an interpreting claim."
+            )
+            flags.append({
+                "code": "possible_translation_payment_order",
+                "title": "Possible written-translation payment notice",
+                "detail": detail,
+                "probability": to_noul,
+                "confidence": to_conf,
+            })
+            warnings.append(detail)
+        elif to_noul is not None and (0.35 <= to_noul < 0.80 or (to_noul >= 0.80 and to_conf < 0.80)):
+            detail = (
+                f"Decisions API was uncertain whether this is a written-translation payment notice "
+                f"(p={to_noul:.2f}, conf={to_conf:.2f}). Confirm interpreting vs translation."
+            )
+            flags.append({
+                "code": "uncertain_translation_payment_order",
+                "title": "Uncertain translation payment-notice check",
+                "detail": detail,
+                "probability": to_noul,
+                "confidence": to_conf,
+            })
+            warnings.append(detail)
 
     date_status = answers.get("date_evidence_status")
-    if isinstance(date_status, dict) and (date_status.get("confidence") or 0) >= 0.80:
+    if isinstance(date_status, dict):
         d_choice = str(date_status.get("choice") or "").strip()
-        if d_choice == "document_issue_date_only":
-            detail = f"Decisions API observed only document/capture issue dates (conf={date_status['confidence']:.2f}); confirm actual service date."
-            flags.append({"code": "date_issue_only", "title": "Document issue date only", "detail": detail, "probability": date_status["confidence"], "confidence": date_status["confidence"]})
+        d_conf = date_status.get("confidence") or 0
+        if d_conf >= 0.65:
+            if d_choice == "document_issue_date_only":
+                detail = f"Decisions API observed only document/capture issue dates (conf={d_conf:.2f}); confirm actual service date."
+                flags.append({"code": "date_issue_only", "title": "Document issue date only", "detail": detail, "probability": d_conf, "confidence": d_conf})
+                warnings.append(detail)
+            elif d_choice == "future_scheduled_appointment":
+                detail = f"Decisions API flagged a future scheduled appointment/hearing (conf={d_conf:.2f}); confirm completed attendance before filing."
+                flags.append({"code": "date_future_appointment", "title": "Future appointment date detected", "detail": detail, "probability": d_conf, "confidence": d_conf})
+                warnings.append(detail)
+            elif d_choice == "multiple_dates_ambiguous":
+                detail = f"Decisions API flagged multiple competing dates (conf={d_conf:.2f}); confirm the exact service date."
+                flags.append({"code": "date_multiple_ambiguous", "title": "Multiple ambiguous dates detected", "detail": detail, "probability": d_conf, "confidence": d_conf})
+                warnings.append(detail)
+            elif d_choice == "no_date_visible":
+                detail = f"Decisions API saw no usable service date (conf={d_conf:.2f}); confirm actual service date."
+                flags.append({"code": "date_uncertain_or_missing", "title": "Service date not clearly visible", "detail": detail, "probability": d_conf, "confidence": d_conf})
+                warnings.append(detail)
+        elif d_choice == "completed_service_date":
+            detail = f"Decisions API had low confidence on completed service date ({d_choice}, conf={d_conf:.2f}); confirm date."
+            flags.append({"code": "date_uncertain_or_missing", "title": "Uncertain service date confirmation", "detail": detail, "probability": d_conf, "confidence": d_conf})
             warnings.append(detail)
-        elif d_choice == "future_scheduled_appointment":
-            detail = f"Decisions API flagged a future scheduled appointment/hearing (conf={date_status['confidence']:.2f}); confirm completed attendance before filing."
-            flags.append({"code": "date_future_appointment", "title": "Future appointment date detected", "detail": detail, "probability": date_status["confidence"], "confidence": date_status["confidence"]})
-            warnings.append(detail)
-        elif d_choice == "multiple_dates_ambiguous":
-            detail = f"Decisions API flagged multiple competing dates (conf={date_status['confidence']:.2f}); confirm the exact service date."
-            flags.append({"code": "date_multiple_ambiguous", "title": "Multiple ambiguous dates detected", "detail": detail, "probability": date_status["confidence"], "confidence": date_status["confidence"]})
-            warnings.append(detail)
+
+    if missing_critical:
+        detail = (
+            "Decisions API returned incomplete safety checks (missing: "
+            + ", ".join(missing_critical)
+            + "). Verify eligibility, agency, work type, and service date manually."
+        )
+        flags.append({
+            "code": "decisions_incomplete_safety_checks",
+            "title": "Incomplete Decisions safety checks",
+            "detail": detail,
+            "probability": 1.0,
+            "confidence": 1.0,
+        })
+        warnings.append(detail)
 
     decisions["flags"] = flags
     decisions["warnings"] = warnings
@@ -1752,20 +1875,34 @@ def evaluate_source_decisions(
             raise ValueError("Decisions API response was not a JSON object.")
         usage_raw = data.get("usage")
         answers = _sanitize_decision_answers(data.get("answers"))
+        missing_questions = [k for k in GEMINI_DECISION_QUESTIONS if k not in answers]
+        missing_critical = [k for k in CRITICAL_DECISION_KEYS if k not in answers]
         usage_meta = safe_decisions_usage_metadata({
             "model": config.decisions_model,
             "started_at": started_at,
             "elapsed_ms": max(0, round((time.perf_counter() - started_clock) * 1000)),
             "usage": usage_raw,
         })
+        status = "ok" if (answers and not missing_critical) else ("partial" if answers else "failed")
+        reason = (
+            ""
+            if status == "ok"
+            else (
+                "Decisions API returned incomplete critical answers: " + ", ".join(missing_critical)
+                if answers
+                else "Decisions API returned no valid calibrated answers."
+            )
+        )
         return {
-            "status": "ok" if answers else "failed",
+            "status": status,
             "attempted": True,
             "model": config.decisions_model,
             "answers": answers,
+            "missing_questions": missing_questions,
+            "missing_critical_questions": missing_critical,
             "flags": [],
-            "warnings": [] if answers else ["Decisions API returned no valid calibrated answers."],
-            "reason": "" if answers else "Decisions API returned no valid calibrated answers.",
+            "warnings": [] if status == "ok" else [reason],
+            "reason": reason,
         }, usage_meta
     except Exception as exc:  # noqa: BLE001 - Decisions API failure must not abort main OCR recovery.
         usage_meta = safe_decisions_usage_metadata({
@@ -2020,7 +2157,10 @@ def _recover_with_gemini_interactions(
             rendered_page_images=None,
             text_only=True,
         )
-        if decisions_fast.get("status") == "ok":
+        if (
+            decisions_fast.get("status") == "ok"
+            and not decisions_fast.get("missing_critical_questions")
+        ):
             fast_norm = _normalize_ai_payload(
                 {
                     "raw_visible_text": deterministic_text,
@@ -2260,7 +2400,7 @@ def _recover_with_gemini_interactions(
                         usage=None,
                         decisions_usage=local_d_usage,
                     )
-                if local_decisions.get("status") == "ok":
+                if local_decisions.get("status") in {"ok", "partial"}:
                     _corroborate_with_decisions(local_result, local_decisions)
             return local_result
 
@@ -2348,7 +2488,7 @@ def _recover_with_gemini_interactions(
         )
         if d_usage:
             decisions_usage = d_usage
-        if decisions.get("status") == "ok":
+        if decisions.get("status") in {"ok", "partial"}:
             _corroborate_with_decisions(normalized, decisions)
 
     if not normalized["raw_visible_text"]:

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     from scripts.entity_rules import normalize_text
@@ -84,10 +85,18 @@ class ServiceDateEvidence:
     value: str = ""
     candidates: tuple[str, ...] = ()
     warning: str = ""
+    future_appointment_dates: tuple[str, ...] = ()
 
     @property
     def needs_confirmation(self) -> bool:
-        return bool(self.candidates and not self.value)
+        return bool((self.candidates or self.future_appointment_dates) and not self.value)
+
+
+def _current_lisbon_date_iso() -> str:
+    try:
+        return datetime.now(ZoneInfo("Europe/Lisbon")).date().isoformat()
+    except ZoneInfoNotFoundError:
+        return date.today().isoformat()
 
 
 def _date_role(text: str, start: int, end: int, *, notification: bool = False) -> str:
@@ -112,14 +121,15 @@ def _date_role(text: str, start: int, end: int, *, notification: bool = False) -
     right_positions = [position for char in "\n;.!?" if (position := text.find(char, end)) >= 0]
     right_boundary = min(right_positions, default=len(text))
     clause = text[left_boundary:right_boundary]
+    if CANCELLED_DATE_RE.search(clause):
+        return "other"
     if notification:
         # An interpreter mentioned in an unrelated part of the file does not
         # establish whose hearing/attendance a later date describes.
         paragraph_break = text.rfind("\n\n", 0, start)
         paragraph_start = max(paragraph_break + 2 if paragraph_break >= 0 else 0, start - 500)
         context = text[paragraph_start:right_boundary]
-        if (not INTERPRETING_CONTEXT_RE.search(context) or CANCELLED_DATE_RE.search(clause)
-                or OTHER_ATTENDEE_RE.search(clause)):
+        if not INTERPRETING_CONTEXT_RE.search(context) or OTHER_ATTENDEE_RE.search(clause):
             return "other"
     relative_start = start - left_boundary
     relative_end = end - left_boundary
@@ -141,13 +151,19 @@ def _date_role(text: str, start: int, end: int, *, notification: bool = False) -
     return min(labels, key=lambda item: (item[0], item[1] != "other"))[1]
 
 
-def service_date_evidence(text: str, *, source_kind: str = "") -> ServiceDateEvidence:
+def service_date_evidence(
+    text: str,
+    *,
+    source_kind: str = "",
+    reference_date: str | None = None,
+) -> ServiceDateEvidence:
     normalized = re.sub(
         r"(\b\d{1,2}[/-]\d{1,2}[/-])\s*\n\s*(20\d{2}\b)",
         r"\1\2",
         normalize_text(text or ""),
     )
     notification = source_kind == "notification_pdf"
+    ref_date = str(reference_date or "").strip() or _current_lisbon_date_iso()
     found: list[tuple[str, str]] = []
     for match in DATE_RE.finditer(normalized):
         iso_year, iso_month, iso_day, eu_day, eu_month, eu_year, named_day, named_month, named_year = match.groups()
@@ -159,19 +175,45 @@ def service_date_evidence(text: str, *, source_kind: str = "") -> ServiceDateEvi
             continue
         found.append((value, _date_role(normalized, match.start(), match.end(), notification=notification)))
     candidates = tuple(dict.fromkeys(value for value, _role in found))
-    service_dates = tuple(dict.fromkeys(value for value, role in found
-                                       if role in {"service", "appointment"}))
-    if len(service_dates) == 1:
-        return ServiceDateEvidence(value=service_dates[0], candidates=candidates)
-    if len(service_dates) > 1:
-        return ServiceDateEvidence(candidates=candidates, warning="Several service dates appear in the source. Confirm the date of the interpreting service before PDF creation.")
+    past_service = tuple(dict.fromkeys(value for value, role in found if role == "service" and value <= ref_date))
+    past_appt = tuple(dict.fromkeys(value for value, role in found if role == "appointment" and value <= ref_date))
+    future_dates = tuple(dict.fromkeys(value for value, role in found if role in {"service", "appointment"} and value > ref_date))
+
+    if future_dates and not past_service and not past_appt:
+        return ServiceDateEvidence(
+            candidates=candidates,
+            future_appointment_dates=future_dates,
+            warning=(
+                f"This document schedules a future interpreting appointment ({', '.join(future_dates)}) after {ref_date}. "
+                "Do not prepare a fee request before the service takes place; confirm the actual completed interpreting date afterward."
+            ),
+        )
+    if len(past_service) == 1 and not past_appt:
+        return ServiceDateEvidence(value=past_service[0], candidates=candidates, future_appointment_dates=future_dates)
+    if not past_service and len(past_appt) == 1 and not future_dates:
+        return ServiceDateEvidence(value=past_appt[0], candidates=candidates)
+    if len(past_service) + len(past_appt) > 1 or (past_appt and future_dates):
+        return ServiceDateEvidence(
+            candidates=candidates,
+            future_appointment_dates=future_dates,
+            warning="Several service or appointment dates appear in the source. Confirm the actual completed interpreting date before PDF creation.",
+        )
     if not notification and len(candidates) == 1 and any(role == "unknown" for _value, role in found):
+        if candidates[0] > ref_date:
+            return ServiceDateEvidence(
+                candidates=candidates,
+                future_appointment_dates=(candidates[0],),
+                warning=(
+                    f"The source date ({candidates[0]}) is in the future (after {ref_date}). "
+                    "Confirm the actual completed interpreting date once the service takes place."
+                ),
+            )
         # Preserve the single unlabelled-date case; explicit issue, appointment
         # and capture labels never supply the service date by themselves.
         return ServiceDateEvidence(value=candidates[0], candidates=candidates)
     if candidates:
         if notification:
-            return ServiceDateEvidence(candidates=candidates, warning=(
+            return ServiceDateEvidence(candidates=candidates, future_appointment_dates=future_dates, warning=(
                 "The notification needs one explicit interpreting appointment or performed-service date. "
                 "The document's issue, certification or capture date cannot supply it. Confirm the service date before PDF creation."))
         warning = (
@@ -179,7 +221,7 @@ def service_date_evidence(text: str, *, source_kind: str = "") -> ServiceDateEvi
             if len(candidates) > 1 else
             "The source date is labelled as document, appointment or capture metadata. Confirm the date of the interpreting service before PDF creation."
         )
-        return ServiceDateEvidence(candidates=candidates, warning=warning)
+        return ServiceDateEvidence(candidates=candidates, future_appointment_dates=future_dates, warning=warning)
     return ServiceDateEvidence()
 
 

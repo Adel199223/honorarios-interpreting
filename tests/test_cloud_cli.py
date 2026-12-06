@@ -921,6 +921,148 @@ class CloudCliTests(unittest.TestCase):
             with self.subTest(allowed=allowed):
                 self.assertEqual(hook_mod.inspect_command(allowed)["decision"], "allow")
 
+    def test_prepare_intake_accepts_space_repeated_and_mixed_preserving_order(self) -> None:
+        common = {
+            "service_date": "2026-10-20",
+            "service_date_source": "user_confirmed",
+            "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+            "payment_entity": "Example Court",
+            "service_entity": "Example Police Station",
+            "service_entity_type": "police",
+            "entities_differ": True,
+            "service_place": "Example Police Station",
+            "claim_interpreting": True,
+            "closing_city": "Example City",
+            "closing_date": "2026-10-20",
+            "recipient_email": SYNTHETIC_COURT_EMAIL,
+        }
+        i1 = self._write_intake(
+            "order_1",
+            {
+                **common,
+                "case_number": "201/26.0TSTXX",
+                "claim_transport": True,
+                "transport": {"origin": "Example City", "destination": "Example City", "km_one_way": 12, "round_trip_phrase": "ida_volta"},
+            },
+        )
+        i2 = self._write_intake(
+            "order_2",
+            {
+                **common,
+                "case_number": "202/26.0TSTXX",
+                "claim_transport": False,
+                "transport": {"origin": "Example City", "destination": "Example City", "km_one_way": 12, "round_trip_phrase": "ida_volta"},
+            },
+        )
+        i3 = self._write_intake(
+            "order_3",
+            {
+                **common,
+                "case_number": "203/26.0TSTXX",
+                "claim_transport": False,
+                "transport": {"origin": "Example City", "destination": "Example City", "km_one_way": 12, "round_trip_phrase": "ida_volta"},
+            },
+        )
+
+        # 1. Repeated --intake flags on shared_visit preserve both requests & single transport claim.
+        code_rep, prep_rep = _run_cli(
+            [
+                "prepare",
+                "--runtime-root",
+                str(self.runtime_root),
+                "--intake",
+                str(i1),
+                "--intake",
+                str(i2),
+                "--email-grouping",
+                "shared_visit",
+            ]
+        )
+        self.assertEqual(code_rep, 0, prep_rep)
+        self.assertEqual(prep_rep["status"], "prepared", prep_rep)
+        self.assertEqual([item["case_number"] for item in prep_rep["items"]], ["201/26.0TSTXX", "202/26.0TSTXX"])
+        self.assertEqual([item["claim_transport"] for item in prep_rep["items"]], [True, False])
+        self.assertEqual(len(prep_rep["handoffs"]), 1)
+        self.assertEqual(len(prep_rep["handoffs"][0]["attachment_files"]), 2)
+        for item in prep_rep["items"]:
+            self.assertTrue(Path(item["pdf_path"]).is_file())
+            self.assertIn(item["case_number"], _pdf_text(Path(item["pdf_path"])))
+
+        # 2. Mixed space-separated + repeated --intake in reverse order preserves exact CLI order.
+        # Use fresh runtime so existing items aren't flagged as duplicates.
+        rt2 = self.root / "runtime_mixed"
+        create_synthetic_runtime(rt2)
+        code_mix, prep_mix = _run_cli(
+            [
+                "prepare",
+                "--runtime-root",
+                str(rt2),
+                "--intake",
+                str(i3),
+                str(i1),
+                "--intake",
+                str(i2),
+                "--email-grouping",
+                "individual",
+            ]
+        )
+        self.assertEqual(code_mix, 0, prep_mix)
+        self.assertEqual(prep_mix["status"], "prepared", prep_mix)
+        self.assertEqual(
+            [item["case_number"] for item in prep_mix["items"]],
+            ["203/26.0TSTXX", "201/26.0TSTXX", "202/26.0TSTXX"],
+        )
+        self.assertEqual(len(prep_mix["handoffs"]), 3)
+
+        # 3. Missing second intake fails cleanly.
+        missing = self.runtime_root / "output" / "intakes" / "does_not_exist.json"
+        code_miss, err_miss = _run_cli(
+            [
+                "prepare",
+                "--runtime-root",
+                str(rt2),
+                "--intake",
+                str(i1),
+                "--intake",
+                str(missing),
+            ]
+        )
+        self.assertNotEqual(code_miss, 0)
+        self.assertIn("error", err_miss)
+
+        # 4. Duplicate identical intake path fails cleanly without double-claiming.
+        code_dup, err_dup = _run_cli(
+            [
+                "prepare",
+                "--runtime-root",
+                str(rt2),
+                "--intake",
+                str(i1),
+                "--intake",
+                str(i1),
+            ]
+        )
+        self.assertNotEqual(code_dup, 0)
+        self.assertIn("Duplicate --intake path", err_dup.get("error", ""))
+
+        # 5. Shared_visit with missing expected intake (single non-claiming? No, two claims -> blocked; single transport claim=False).
+        # Verify missing expected intake file or omitted required flag cleanly errors via argparse / CLI.
+        bad_json = self.runtime_root / "output" / "intakes" / "corrupt.json"
+        bad_json.write_text("{not valid json", encoding="utf-8")
+        code_bad, err_bad = _run_cli(
+            [
+                "prepare",
+                "--runtime-root",
+                str(rt2),
+                "--intake",
+                str(i1),
+                "--intake",
+                str(bad_json),
+            ]
+        )
+        self.assertNotEqual(code_bad, 0)
+        self.assertIn("error", err_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

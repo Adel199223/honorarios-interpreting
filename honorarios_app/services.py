@@ -774,7 +774,7 @@ def parse_exif_date(value: Any) -> str:
 
 def extract_first_date(text: str, *, source_kind: str = "") -> str:
     """Compatibility entry point for contextual, mixed-format date parsing."""
-    return service_date_evidence(text, source_kind=source_kind).value
+    return service_date_evidence(text, source_kind=source_kind, reference_date=app_current_date()).value
 
 
 def extract_visible_metadata_date(text: str) -> str:
@@ -819,7 +819,10 @@ def extract_candidate_fields(text: str, paths: AppPaths, *, source_kind: str = "
         fields["source_case_number"] = raw_case
         fields["case_number"] = normalize_case_number(raw_case)
 
-    service_date = extract_first_date(source_text, source_kind=source_kind)
+    date_evidence = service_date_evidence(source_text, source_kind=source_kind, reference_date=app_current_date())
+    if date_evidence.future_appointment_dates and not date_evidence.value:
+        fields["future_appointment_dates"] = list(date_evidence.future_appointment_dates)
+    service_date = date_evidence.value
     if service_date:
         fields["service_date"] = service_date
         fields["service_date_source"] = "document_text"
@@ -995,7 +998,7 @@ def _source_place_fields(text: str, paths: AppPaths) -> tuple[dict[str, Any], st
 
 
 def _source_rule_warnings(text: str, paths: AppPaths, *, source_kind: str = "") -> list[str]:
-    date_warning = service_date_evidence(text, source_kind=source_kind).warning
+    date_warning = service_date_evidence(text, source_kind=source_kind, reference_date=app_current_date()).warning
     _fields, place_warning = _source_place_fields(text, paths)
     return [warning for warning in (date_warning, place_warning) if warning]
 
@@ -1794,8 +1797,14 @@ def merge_ai_recovery_into_intake(intake: dict[str, Any], ai_recovery: dict[str,
     raw_visible_text = str(ai_recovery.get("raw_visible_text") or "").strip()
     if raw_visible_text:
         intake["source_text"] = combine_text_parts(str(intake.get("source_text") or ""), raw_visible_text)
-    date_evidence = service_date_evidence(str(intake.get("source_text") or ""),
-                                        source_kind=str(intake.get("source_kind") or ""))
+    today_iso = app_current_date()
+    date_evidence = service_date_evidence(
+        str(intake.get("source_text") or ""),
+        source_kind=str(intake.get("source_kind") or ""),
+        reference_date=today_iso,
+    )
+    if date_evidence.future_appointment_dates and not date_evidence.value:
+        intake["future_appointment_dates"] = list(date_evidence.future_appointment_dates)
 
     raw_case = _first_ai_field(ai_recovery, "raw_case_number", "source_case_number", "case_number").upper()
     if raw_case and not intake.get("case_number") and valid_source_case(raw_case):
@@ -1814,8 +1823,18 @@ def merge_ai_recovery_into_intake(intake: dict[str, Any], ai_recovery: dict[str,
         intake["service_date_source"] = _service_date_source_for_ai(intake, date_evidence.value)
     if service_date and service_date != date_evidence.value:
         warnings = intake["ai_recovery"].setdefault("warnings", [])
-        warnings.append("The AI-suggested date was not supported by one clear service date in the visible text. Check or confirm the service date before PDF creation.")
-    if date_evidence.needs_confirmation and "user_confirmed" not in str(intake.get("service_date_source") or ""):
+        if service_date > today_iso:
+            warnings.append(
+                f"The AI-suggested date ({service_date}) is in the future after {today_iso} and was not prefilled as a completed service."
+            )
+        else:
+            warnings.append("The AI-suggested date was not supported by one clear service date in the visible text. Check or confirm the service date before PDF creation.")
+    raw_sd = str(intake.get("service_date") or "").strip()
+    is_future_sd = _looks_like_iso_date(raw_sd) and raw_sd > today_iso
+    if (
+        (date_evidence.needs_confirmation or is_future_sd)
+        and "user_confirmed" not in str(intake.get("service_date_source") or "")
+    ):
         intake.pop("service_date", None)
         intake.pop("service_date_source", None)
 
@@ -7670,13 +7689,29 @@ def _review_effective_intake_standard(effective_intake: dict[str, Any], profile:
 
     try:
         # Match the shared generator's calendar validation before either history read.
-        datetime.strptime(get_service_date_value(effective_intake), "%Y-%m-%d")
+        resolved_service_date = datetime.strptime(get_service_date_value(effective_intake), "%Y-%m-%d").date().isoformat()
     except (IntakeError, ValueError) as exc:
         return {
             "status": "error",
             "message": f"A valid service date in YYYY-MM-DD is required before checking duplicates: {exc}",
             "questions": [],
             "next_safe_action": review_next_safe_action("error"),
+            "send_allowed": False,
+        }
+    today_iso = app_current_date()
+    if resolved_service_date > today_iso:
+        future_questions = question_payload([q for q in missing_questions(effective_intake) if q.get("field") == "service_date"])
+        if not future_questions:
+            future_questions = question_payload([q for q in missing_questions({**effective_intake, "service_date": ""}) if q.get("field") == "service_date"])
+        return {
+            "status": "needs_info",
+            "message": (
+                f"Service date {resolved_service_date} is in the future (after {today_iso}). "
+                "Do not prepare a fee request before the interpreting service takes place."
+            ),
+            "questions": future_questions,
+            "question_text": format_numbered_questions(future_questions),
+            "next_safe_action": review_next_safe_action("needs_info", questions=future_questions),
             "send_allowed": False,
         }
 

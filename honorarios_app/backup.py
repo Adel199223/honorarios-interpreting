@@ -244,6 +244,21 @@ def _undated_translation_key(row: Any) -> tuple[str, str, str] | None:
     return ("undated_translation", source.strip(), case)
 
 
+def _preserve_missing_pdfs(target: dict[str, Any], source: dict[str, Any]) -> None:
+    """Copy non-empty PDF paths from source to target when missing on target."""
+    if not target.get("pdf") and source.get("pdf"):
+        target["pdf"] = copy.deepcopy(source["pdf"])
+    if isinstance(target.get("underlying_requests"), list) and isinstance(source.get("underlying_requests"), list):
+        source_sub_pdfs = [
+            sr.get("pdf")
+            for sr in source["underlying_requests"]
+            if isinstance(sr, dict)
+        ]
+        for idx_sr, sr in enumerate(target["underlying_requests"]):
+            if isinstance(sr, dict) and not sr.get("pdf") and idx_sr < len(source_sub_pdfs) and source_sub_pdfs[idx_sr]:
+                sr["pdf"] = copy.deepcopy(source_sub_pdfs[idx_sr])
+
+
 def merge_history(local: list, incoming: list, *, duplicate: bool) -> list:
     result = {}
     allowed_statuses = {"sent", "superseded", "trashed", "not_found", "archived"} | ({None, "", "drafted"} if duplicate else {"active"})
@@ -277,6 +292,15 @@ def merge_history(local: list, incoming: list, *, duplicate: bool) -> list:
                 raise IntakeError("Backup contains conflicting draft identities or attachment history. Reconcile it before restoring.")
             old_status = old.get("status") or "sent"
             new_status = row.get("status") or "sent"
+            old_method = str(old.get("verification_method") or "").strip()
+            new_method = str(row.get("verification_method") or "").strip()
+            old_verified = old_status == "sent" and old_method == "gmail_sent_exact_attachments"
+            new_verified = new_status == "sent" and new_method == "gmail_sent_exact_attachments"
+            if old_verified and new_verified:
+                old_msg = str(old.get("sent_message_id") or "").strip()
+                new_msg = str(row.get("sent_message_id") or "").strip()
+                if old_msg and new_msg and old_msg != new_msg:
+                    raise IntakeError("Backup contains conflicting verified Gmail Sent message IDs. Reconcile locally first.")
             # Prefer explicitly newer local evidence; missing/equal timestamps
             # cannot authorize retirement or resurrection of a draft.
             old_time = str(old.get("updated_at") or old.get("drafted_at") or "")
@@ -284,10 +308,16 @@ def merge_history(local: list, incoming: list, *, duplicate: bool) -> list:
             if old_status != new_status and (not old_time or not new_time or old_time == new_time):
                 raise IntakeError("Backup draft status conflicts with local history without a clear newer update. Reconcile it before restoring.")
             newer = new_time and (not old_time or datetime.fromisoformat(new_time) > datetime.fromisoformat(old_time))
+            if newer and old_verified and not new_verified:
+                raise IntakeError("Backup cannot downgrade independently verified Gmail Sent history to weaker evidence.")
             if newer and old_status != new_status and (old_status == "sent" or new_status not in {"active", "drafted", "sent"}):
                 raise IntakeError("Backup cannot retire an existing local draft or undo sent history. Reconcile that status locally first.")
             if newer:
-                result[key] = copy.deepcopy(row)
+                merged_row = copy.deepcopy(row)
+                _preserve_missing_pdfs(merged_row, old)
+                result[key] = merged_row
+            else:
+                _preserve_missing_pdfs(old, row)
         else:
             result[key] = copy.deepcopy(row)
     return list(result.values())
