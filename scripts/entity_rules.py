@@ -265,3 +265,22 @@ def _location_clause(location: str) -> str:
     if normalized.startswith(("gnr", "psp")):
         return f"na {location}"
     return f"em {location}"
+
+
+_ENGLISH_ADDRESSEE_LEAKAGE_RE = re.compile(
+    r"\b(?:office|prosecutor(?:'s)?|courthouse|ministry|police station|district court|magistrate)\b"
+)
+
+
+def english_addressee_leakage_token(text: str) -> str | None:
+    """Return an untranslated English institutional noun in `text`, exempting synthetic fixtures."""
+    for raw_line in str(text or "").splitlines():
+        normalized = normalize_text(raw_line).strip()
+        if not normalized:
+            continue
+        if re.search(r"\b(?:example|fictional)\b", normalized):
+            continue
+        match = _ENGLISH_ADDRESSEE_LEAKAGE_RE.search(normalized)
+        if match:
+            return match.group(0)
+    return None

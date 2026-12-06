@@ -121,12 +121,33 @@ def verify_pdf_text(path: Path, intake: dict[str, Any], rendered: Any) -> list[s
     return missing
 
 
+def _render_png_with_pymupdf(pdf_path: Path, prefix: Path, *, max_pages: int | None = None, dpi: int = 200) -> list[str]:
+    """Fallback PNG renderer via optional PyMuPDF (`fitz`) when `pdftoppm` is absent."""
+    try:
+        import fitz  # type: ignore[import-not-found]
+    except Exception:
+        return []
+    rendered: list[str] = []
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    with fitz.open(str(pdf_path)) as doc:
+        limit = len(doc) if max_pages is None else min(len(doc), max(1, int(max_pages)))
+        for index in range(limit):
+            pix = doc[index].get_pixmap(dpi=dpi)
+            out_path = Path(f"{prefix}-{index + 1}.png")
+            pix.save(str(out_path))
+            rendered.append(str(out_path.resolve()))
+    return rendered
+
+
 def render_png(pdf_path: Path, render_dir: Path) -> list[str]:
-    pdftoppm = shutil.which("pdftoppm")
-    if not pdftoppm:
-        raise IntakeError("pdftoppm is not available; cannot render PNG preview.")
     render_dir.mkdir(parents=True, exist_ok=True)
     prefix = render_dir / f"{pdf_path.stem}-render"
+    pdftoppm = shutil.which("pdftoppm")
+    if not pdftoppm:
+        fallback = _render_png_with_pymupdf(pdf_path, prefix, dpi=200)
+        if fallback:
+            return fallback
+        raise IntakeError("pdftoppm is not available; cannot render PNG preview.")
     result = subprocess.run(
         [pdftoppm, "-png", str(pdf_path), str(prefix)],
         check=False,

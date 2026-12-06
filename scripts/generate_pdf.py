@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4
@@ -20,6 +21,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 try:
     from scripts.entity_rules import (
         build_service_place_clause,
+        english_addressee_leakage_token,
         has_pj_host_building,
         is_non_court_service_type,
         normalize_text,
@@ -32,6 +34,7 @@ try:
 except ModuleNotFoundError:
     from entity_rules import (
         build_service_place_clause,
+        english_addressee_leakage_token,
         has_pj_host_building,
         is_non_court_service_type,
         normalize_text,
@@ -125,6 +128,13 @@ def require_text(data: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise IntakeError(f"Missing required field: {key}")
     return value.strip()
+
+
+def current_lisbon_date_obj() -> date:
+    try:
+        return datetime.now(ZoneInfo("Europe/Lisbon")).date()
+    except ZoneInfoNotFoundError:
+        return date.today()
 
 
 def parse_iso_date(value: str, field_name: str) -> date:
@@ -460,7 +470,20 @@ def build_rendered_request(intake: dict[str, Any], profile: dict[str, Any]) -> R
         require_text(intake, "addressee")
     case_number = require_text(intake, "case_number")
     service_date = parse_iso_date(get_service_date_value(intake), "service_date")
+    today_lisbon = current_lisbon_date_obj()
+    if service_date > today_lisbon:
+        raise IntakeError(
+            f"Service date {service_date.isoformat()} is in the future (after {today_lisbon.isoformat()}). "
+            "Do not generate a fee request before the in-person interpreting service has taken place."
+        )
     addressee = str(intake.get("addressee") or entities["payment_entity"]).strip()
+    leak_token = english_addressee_leakage_token(addressee)
+    if leak_token:
+        raise IntakeError(
+            f"Addressee contains untranslated English text ('{leak_token}'). "
+            "Provide the official Portuguese addressee including the city/locality "
+            "(for example, 'Ministério Público de <Cidade>' or 'Tribunal Judicial de <Cidade>')."
+        )
     service_entity = str(entities["service_entity"]).strip()
     if not service_entity:
         service_entity = require_text(intake, "service_place")

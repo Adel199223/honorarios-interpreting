@@ -1,11 +1,28 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
+
+_CASE_PREFIX_RE = re.compile(
+    r"^(?:(?:autos\s+de\s+)?(?:processo|proc\.?|nuipc|autos)\s*(?:n\.?\s*[º°o]?\s*)?|(?:n\.\s*[º°o]?[:.\-\s]*|n[º°o][:.\-\s]+)(?=\d+\s*/))[:.\-\s]*",
+    re.IGNORECASE,
+)
+_UNICODE_DASHES_RE = re.compile(r"[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
+_OCR_CHECKDIGIT_COMMA_RE = re.compile(r"^(\d+/\d{2}),(\d[A-Z0-9].*)$")
 
 
 def normalize_case_number(value: str) -> str:
-    compact = re.sub(r"\s+", "", str(value or "")).upper()
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = _UNICODE_DASHES_RE.sub("-", text).strip()
+    while True:
+        stripped = _CASE_PREFIX_RE.sub("", text, count=1).strip()
+        if stripped == text:
+            break
+        text = stripped
+    text = text.rstrip(".,;:").strip()
+    compact = re.sub(r"\s+", "", text).upper()
+    compact = _OCR_CHECKDIGIT_COMMA_RE.sub(r"\1.\2", compact)
     match = re.match(r"^0*(\d+)(/.*)$", compact)
     if match:
         return f"{int(match.group(1))}{match.group(2)}"

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
@@ -87,7 +87,12 @@ from scripts.request_exclusions import (
     validate_request_exclusion_payload,
 )
 from scripts.claim_options import ClaimError, claim_metadata, recorded_travel_requests, travel_binding, validate_shared_travel_groups, validate_travel_payload_groups
-from scripts.entity_rules import build_service_place_clause, classify_entity_type, source_mentions_pj_context
+from scripts.entity_rules import (
+    build_service_place_clause,
+    classify_entity_type,
+    english_addressee_leakage_token,
+    source_mentions_pj_context,
+)
 from scripts.source_parsing import explicit_service_places, ministerio_publico_venue_evidence, service_date_evidence
 from scripts.source_classification import classify_source_work, detect_translation_source, format_translation_rejection, source_scope_fingerprint
 
@@ -769,7 +774,7 @@ def parse_exif_date(value: Any) -> str:
 
 def extract_first_date(text: str, *, source_kind: str = "") -> str:
     """Compatibility entry point for contextual, mixed-format date parsing."""
-    return service_date_evidence(text, source_kind=source_kind).value
+    return service_date_evidence(text, source_kind=source_kind, reference_date=app_current_date()).value
 
 
 def extract_visible_metadata_date(text: str) -> str:
@@ -814,7 +819,10 @@ def extract_candidate_fields(text: str, paths: AppPaths, *, source_kind: str = "
         fields["source_case_number"] = raw_case
         fields["case_number"] = normalize_case_number(raw_case)
 
-    service_date = extract_first_date(source_text, source_kind=source_kind)
+    date_evidence = service_date_evidence(source_text, source_kind=source_kind, reference_date=app_current_date())
+    if date_evidence.future_appointment_dates and not date_evidence.value:
+        fields["future_appointment_dates"] = list(date_evidence.future_appointment_dates)
+    service_date = date_evidence.value
     if service_date:
         fields["service_date"] = service_date
         fields["service_date_source"] = "document_text"
@@ -990,7 +998,7 @@ def _source_place_fields(text: str, paths: AppPaths) -> tuple[dict[str, Any], st
 
 
 def _source_rule_warnings(text: str, paths: AppPaths, *, source_kind: str = "") -> list[str]:
-    date_warning = service_date_evidence(text, source_kind=source_kind).warning
+    date_warning = service_date_evidence(text, source_kind=source_kind, reference_date=app_current_date()).warning
     _fields, place_warning = _source_place_fields(text, paths)
     return [warning for warning in (date_warning, place_warning) if warning]
 
@@ -1233,6 +1241,191 @@ def _default_addressee(payment_entity: str) -> str:
     if classify_entity_type(entity) == 'court':
         return f"Exmo. Sr. Juiz de Direito\n{entity}"
     return f"Exmo. Sr. Procurador da República\n{entity}"
+
+
+_NON_CITY_TAIL_TOKENS = frozenset({
+    "republica", "direito", "office", "court", "justica", "policia", "investigacao",
+    "publico", "trabalho", "familia", "menores", "comercio", "instrucao",
+})
+
+
+def _clean_locality_candidate(raw: str) -> str:
+    cleaned = " ".join(str(raw or "").strip(" .,:;-").split())
+    if not cleaned:
+        return ""
+    folded = fold_match_text(cleaned)
+    if re.search(r"\b(?:example|fictional)\b", folded):
+        return ""
+    if folded in _NON_CITY_TAIL_TOKENS:
+        return ""
+    if any(tok in _NON_CITY_TAIL_TOKENS for tok in folded.split()[-1:]):
+        return ""
+    return cleaned
+
+
+def _extract_locality_hint(intake: Mapping[str, Any], raw_entity: str = "") -> str:
+    """Extract the most specific non-synthetic locality hint from an entity or intake."""
+    for candidate_source in (str(raw_entity or ""), str(intake.get("service_place") or "")):
+        if not candidate_source.strip():
+            continue
+        match = re.search(r"\b(?:de|da|do|of|in)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ' -]{1,60})\s*$", candidate_source, re.IGNORECASE)
+        if match:
+            loc = _clean_locality_candidate(match.group(1))
+            if loc:
+                return loc
+    transport = intake.get("transport") if isinstance(intake.get("transport"), Mapping) else {}
+    for direct in (intake.get("photo_capture_city"), transport.get("destination")):
+        loc = _clean_locality_candidate(str(direct or ""))
+        if loc:
+            return loc
+    place = str(intake.get("service_place") or "").strip()
+    if place and classify_entity_type(place) == "other":
+        place_loc = _clean_locality_candidate(place)
+        if place_loc and not re.search(r"\b(?:posto|esquadra|destacamento|hospital|gabinete|instituto|policia|gnr|psp)\b", fold_match_text(place_loc)):
+            return place_loc
+    return ""
+
+
+def _normalize_portuguese_payment_entity(
+    value: str,
+    *,
+    intake: Mapping[str, Any] | None = None,
+    court_records: list[dict[str, Any]] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Normalize English/conversational MP or court names and match official directory records."""
+    raw = " ".join(str(value or "").split()).strip()
+    if not raw:
+        return "", None
+    folded_raw = fold_match_text(raw)
+    if re.search(r"\b(?:example|fictional)\b", folded_raw):
+        return raw, None
+
+    normalized = raw
+    mp_english = re.match(
+        r"^(?:the\s+)?(?:public\s+prosecutor(?:'s)?\s+office|prosecutor(?:'s)?\s+office|"
+        r"public\s+prosecution\s+office|mp\s+office|minist[eé]rio\s+p[uú]blico\s+office)"
+        r"(?:\s+(?:of|in|de|da|do)\s+(.+))?$",
+        normalized,
+        re.IGNORECASE,
+    )
+    if mp_english:
+        city_tail = _clean_locality_candidate(mp_english.group(1) or "")
+        normalized = f"Ministério Público de {city_tail}" if city_tail else "Ministério Público"
+    else:
+        if re.search(r"\b(?:minist[eé]rio\s+p[uú]blico|procuradoria|diap|tribunal|ju[ií]zo)\b", normalized, re.IGNORECASE):
+            normalized = re.sub(r"\s+\boffice\b\.?$", "", normalized, flags=re.IGNORECASE).strip()
+            normalized = re.sub(
+                r"\b(?:of|in)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ' -]{1,60})\s*$",
+                lambda m: f"de {_clean_locality_candidate(m.group(1)) or m.group(1).strip()}",
+                normalized,
+                flags=re.IGNORECASE,
+            )
+
+    folded_norm = fold_match_text(normalized)
+    records = [r for r in (court_records or []) if isinstance(r, dict)]
+    for record in records:
+        rec_name = str(record.get("name") or "").strip()
+        if not rec_name:
+            continue
+        aliases = [fold_match_text(str(a or "")) for a in (record.get("payment_entity_aliases") or []) if str(a or "").strip()]
+        if folded_norm == fold_match_text(rec_name) or folded_norm in aliases:
+            return rec_name, record
+
+    entity_type = classify_entity_type(normalized)
+    locality = _extract_locality_hint(intake or {}, normalized)
+    if records and entity_type in {"ministerio_publico", "court"} and locality:
+        loc_fold = fold_match_text(locality)
+        matches: list[dict[str, Any]] = []
+        for record in records:
+            rec_name = str(record.get("name") or "").strip()
+            if not rec_name or classify_entity_type(rec_name) != entity_type:
+                continue
+            rec_city = fold_match_text(str(record.get("city") or record.get("locality") or ""))
+            rec_name_fold = fold_match_text(rec_name)
+            rec_email_prefix = fold_match_text(str(record.get("email") or "").split("@", 1)[0].split(".", 1)[0])
+            if (
+                (rec_city and loc_fold == rec_city)
+                or re.search(rf"(?<!\w){re.escape(loc_fold)}(?!\w)", rec_name_fold)
+                or (len(loc_fold) >= 3 and rec_email_prefix == loc_fold)
+            ):
+                matches.append(record)
+        if len(matches) == 1:
+            return str(matches[0].get("name") or normalized).strip(), matches[0]
+
+    if entity_type == "ministerio_publico" and folded_norm in {
+        "ministerio publico",
+        "servicos do ministerio publico",
+        "procuradoria da republica",
+    } and locality:
+        return f"Ministério Público de {locality}", None
+
+    return normalized, None
+
+
+def _sync_venue_fields_on_edit(
+    intake: dict[str, Any],
+    *,
+    field: str,
+    old_place: str,
+    old_entity: str,
+    new_value: str,
+) -> None:
+    """Keep dependent service venue and `service_place_phrase` coherent after edits."""
+    cleaned = str(new_value or "").strip()
+    if not cleaned:
+        return
+    old_place_clean = str(old_place or "").strip()
+    old_entity_clean = str(old_entity or "").strip()
+    old_place_fold = fold_match_text(old_place_clean)
+    old_entity_fold = fold_match_text(old_entity_clean)
+    new_fold = fold_match_text(cleaned)
+    existing_phrase = str(intake.get("service_place_phrase") or "").strip()
+    phrase_fold = fold_match_text(existing_phrase)
+    stale_phrase = (
+        not existing_phrase
+        or (bool(old_place_fold) and old_place_fold in phrase_fold)
+        or (bool(old_entity_fold) and old_entity_fold in phrase_fold)
+        or phrase_fold.startswith("em diligencia realizada ")
+    )
+
+    if field == "service_place":
+        intake["service_place"] = cleaned
+        if source_mentions_pj_context(intake):
+            entity = "Polícia Judiciária"
+            intake["service_entity"] = entity
+        elif not old_entity_clean or old_entity_fold == old_place_fold:
+            entity = cleaned
+            intake["service_entity"] = cleaned
+        else:
+            entity = str(intake.get("service_entity") or cleaned).strip()
+        entity_type = classify_entity_type(entity)
+        payment_type = classify_entity_type(str(intake.get("payment_entity") or ""))
+        intake["service_entity_type"] = entity_type
+        intake["entities_differ"] = (
+            fold_match_text(entity) != fold_match_text(str(intake.get("payment_entity") or ""))
+        ) and (
+            entity_type not in {"court", "ministerio_publico"}
+            or (entity_type == "ministerio_publico" and payment_type == "court")
+        )
+        if existing_phrase and stale_phrase:
+            intake["service_place_phrase"] = ""
+        return
+
+    if field == "service_entity":
+        intake["service_entity"] = cleaned
+        if not old_place_clean or old_place_fold == old_entity_fold:
+            intake["service_place"] = cleaned
+        entity_type = classify_entity_type(cleaned)
+        payment_type = classify_entity_type(str(intake.get("payment_entity") or ""))
+        intake["service_entity_type"] = entity_type
+        intake["entities_differ"] = (
+            new_fold != fold_match_text(str(intake.get("payment_entity") or ""))
+        ) and (
+            entity_type not in {"court", "ministerio_publico"}
+            or (entity_type == "ministerio_publico" and payment_type == "court")
+        )
+        if existing_phrase and stale_phrase:
+            intake["service_place_phrase"] = ""
 
 
 def build_profile_proposal(candidate: dict[str, Any], profile_decision: dict[str, Any], profiles: dict[str, Any]) -> dict[str, Any]:
@@ -1604,8 +1797,14 @@ def merge_ai_recovery_into_intake(intake: dict[str, Any], ai_recovery: dict[str,
     raw_visible_text = str(ai_recovery.get("raw_visible_text") or "").strip()
     if raw_visible_text:
         intake["source_text"] = combine_text_parts(str(intake.get("source_text") or ""), raw_visible_text)
-    date_evidence = service_date_evidence(str(intake.get("source_text") or ""),
-                                        source_kind=str(intake.get("source_kind") or ""))
+    today_iso = app_current_date()
+    date_evidence = service_date_evidence(
+        str(intake.get("source_text") or ""),
+        source_kind=str(intake.get("source_kind") or ""),
+        reference_date=today_iso,
+    )
+    if date_evidence.future_appointment_dates and not date_evidence.value:
+        intake["future_appointment_dates"] = list(date_evidence.future_appointment_dates)
 
     raw_case = _first_ai_field(ai_recovery, "raw_case_number", "source_case_number", "case_number").upper()
     if raw_case and not intake.get("case_number") and valid_source_case(raw_case):
@@ -1624,8 +1823,18 @@ def merge_ai_recovery_into_intake(intake: dict[str, Any], ai_recovery: dict[str,
         intake["service_date_source"] = _service_date_source_for_ai(intake, date_evidence.value)
     if service_date and service_date != date_evidence.value:
         warnings = intake["ai_recovery"].setdefault("warnings", [])
-        warnings.append("The AI-suggested date was not supported by one clear service date in the visible text. Check or confirm the service date before PDF creation.")
-    if date_evidence.needs_confirmation and "user_confirmed" not in str(intake.get("service_date_source") or ""):
+        if service_date > today_iso:
+            warnings.append(
+                f"The AI-suggested date ({service_date}) is in the future after {today_iso} and was not prefilled as a completed service."
+            )
+        else:
+            warnings.append("The AI-suggested date was not supported by one clear service date in the visible text. Check or confirm the service date before PDF creation.")
+    raw_sd = str(intake.get("service_date") or "").strip()
+    is_future_sd = _looks_like_iso_date(raw_sd) and raw_sd > today_iso
+    if (
+        (date_evidence.needs_confirmation or is_future_sd)
+        and "user_confirmed" not in str(intake.get("service_date_source") or "")
+    ):
         intake.pop("service_date", None)
         intake.pop("service_date_source", None)
 
@@ -1800,12 +2009,44 @@ def pdf_text_from_bytes(content: bytes) -> str:
     return _pdf_text_and_page_count(content)[0]
 
 
+def _pymupdf_available() -> bool:
+    try:
+        import fitz  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    return hasattr(fitz, "open")
+
+
+def _render_pdf_pages_with_pymupdf(pdf_path: Path, prefix: Path, *, max_pages: int, dpi: int = 200) -> list[Path]:
+    """Render up to `max_pages` PDF pages to PNGs using optional PyMuPDF (`fitz`)."""
+    import fitz  # type: ignore[import-not-found]
+
+    paths: list[Path] = []
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    with fitz.open(str(pdf_path)) as doc:
+        limit = min(len(doc), max(1, int(max_pages)))
+        for index in range(limit):
+            pix = doc[index].get_pixmap(dpi=dpi)
+            out_path = Path(f"{prefix}-{index + 1}.png")
+            pix.save(str(out_path))
+            paths.append(out_path.resolve())
+    return paths
+
+
 def render_pdf_pages_for_source(pdf_path: Path, *, max_pages: int = MAX_PDF_OCR_PAGES) -> tuple[list[Path], list[str]]:
     warnings: list[str] = []
+    prefix = pdf_path.parent / f"{pdf_path.stem}_page"
     pdftoppm = shutil.which("pdftoppm")
     if not pdftoppm:
+        if _pymupdf_available():
+            try:
+                paths = _render_pdf_pages_with_pymupdf(pdf_path, prefix, max_pages=max_pages, dpi=200)
+                if not paths:
+                    warnings.append("PyMuPDF rendered no page images for this weak/scanned PDF.")
+                return paths, warnings
+            except Exception as exc:
+                return [], [f"PyMuPDF could not render weak/scanned PDF pages: {exc}"]
         return [], ["pdftoppm is not available; weak/scanned PDF page images could not be rendered for preview or AI recovery."]
-    prefix = pdf_path.parent / f"{pdf_path.stem}_page"
     try:
         result = subprocess.run(
             [pdftoppm, "-png", "-r", "200", "-f", "1", "-l", str(max_pages), str(pdf_path), str(prefix)],
@@ -5787,7 +6028,13 @@ def answer_to_iso_date(value: str) -> str:
     return extracted
 
 
-def apply_answer_to_intake(intake: dict[str, Any], field: str, answer: str) -> None:
+def apply_answer_to_intake(
+    intake: dict[str, Any],
+    field: str,
+    answer: str,
+    *,
+    court_records: list[dict[str, Any]] | None = None,
+) -> None:
     value = str(answer or "").strip()
     if not value:
         return
@@ -5864,12 +6111,25 @@ def apply_answer_to_intake(intake: dict[str, Any], field: str, answer: str) -> N
         return
 
     if field == "payment_entity":
-        if intake.get("photo_defaults_applied") and value != intake.get("payment_entity"):
+        normalized_payer, matched_record = _normalize_portuguese_payment_entity(
+            value,
+            intake=intake,
+            court_records=court_records,
+        )
+        if intake.get("photo_defaults_applied") and normalized_payer != intake.get("payment_entity"):
             for routing_field in ("addressee", "recipient_email", "court_email", "court_email_key", "recipient_override_reason", "court_email_override_reason"):
                 intake[routing_field] = ""
-        intake["payment_entity"] = value
-        if not str(intake.get("addressee") or "").strip():
-            intake["addressee"] = _default_addressee(value)
+        intake["payment_entity"] = normalized_payer
+        if matched_record is not None:
+            intake["addressee"] = str(matched_record.get("addressee") or "").strip() or _default_addressee(normalized_payer)
+            rec_email = str(matched_record.get("email") or "").strip()
+            if rec_email and not str(intake.get("recipient_email") or "").strip():
+                intake["recipient_email"] = rec_email
+                intake["court_email"] = rec_email
+            if str(matched_record.get("key") or "").strip() and not str(intake.get("court_email_key") or "").strip():
+                intake["court_email_key"] = str(matched_record["key"]).strip()
+        elif not str(intake.get("addressee") or "").strip() or english_addressee_leakage_token(str(intake.get("addressee") or "")):
+            intake["addressee"] = _default_addressee(normalized_payer)
         return
 
     if field == "recipient_email" and intake.get("photo_defaults_applied"):
@@ -5879,31 +6139,44 @@ def apply_answer_to_intake(intake: dict[str, Any], field: str, answer: str) -> N
         return
 
     if field in {'service_place', 'service_entity'} and (intake.get('photo_defaults_applied') or {}).get('service_place'):
+        old_place = str(intake.get('service_place') or '').strip()
+        old_entity = str(intake.get('service_entity') or '').strip()
         intake[field] = value
         other = 'service_entity' if field == 'service_place' else 'service_place'
         if not str(intake.get(other) or '').strip():
             intake[other] = value
         reconcile_photo_venue_edit(intake)
+        _sync_venue_fields_on_edit(
+            intake,
+            field=field,
+            old_place=old_place,
+            old_entity=old_entity,
+            new_value=value,
+        )
         return
 
     if field == "service_place":
-        intake["service_place"] = value
-        if not str(intake.get("service_place_phrase") or "").strip():
-            entity = 'Polícia Judiciária' if source_mentions_pj_context(intake) else str(intake.get('service_entity') or value)
-            intake['service_place_phrase'] = build_service_place_clause(intake, entity)
+        old_place = str(intake.get("service_place") or "").strip()
+        old_entity = str(intake.get("service_entity") or "").strip()
+        _sync_venue_fields_on_edit(
+            intake,
+            field="service_place",
+            old_place=old_place,
+            old_entity=old_entity,
+            new_value=value,
+        )
         return
 
     if field == "service_entity":
-        intake["service_entity"] = value
-        if not str(intake.get("service_place") or "").strip():
-            intake["service_place"] = value
-        folded = fold_match_text(value)
-        if "gnr" in folded or "guarda nacional republicana" in folded:
-            intake["service_entity_type"] = "gnr"
-            intake["entities_differ"] = True
-        elif "psp" in folded or "policia de seguranca publica" in folded:
-            intake["service_entity_type"] = "psp"
-            intake["entities_differ"] = True
+        old_place = str(intake.get("service_place") or "").strip()
+        old_entity = str(intake.get("service_entity") or "").strip()
+        _sync_venue_fields_on_edit(
+            intake,
+            field="service_entity",
+            old_place=old_place,
+            old_entity=old_entity,
+            new_value=value,
+        )
         return
 
     set_nested_value(intake, field, value)
@@ -5924,15 +6197,16 @@ def apply_numbered_answers(payload: dict[str, Any], paths: AppPaths) -> dict[str
                  else missing_questions(intake))
     mapped = parse_numbered_answers(answer_text, questions)
     applied_fields: list[str] = []
+    court_directory = read_json_list(paths.court_emails)
     for question in questions:
         field = str(question.get("field") or "")
         if field not in mapped:
             continue
         if field == 'photo_capture_city':
             apply_capture_city_answer(intake, mapped[field], preferences=load_photo_defaults(paths.ai_config),
-                                      directory=read_json_list(paths.court_emails))
+                                      directory=court_directory)
         else:
-            apply_answer_to_intake(intake, field, mapped[field])
+            apply_answer_to_intake(intake, field, mapped[field], court_records=court_directory)
         applied_fields.append(field)
 
     review = review_intake_with_profile_evidence(intake, paths)
@@ -6345,9 +6619,30 @@ def effective_intake_for_profile(intake: dict[str, Any], paths: AppPaths) -> tup
         source_location.setdefault('applied_fields', {})['transport.km_one_way'] = effective['transport']['km_one_way']
     preserve_review_field_clears(intake, effective)
     payer = str(effective.get('payment_entity') or '').strip()
-    if (not str(effective.get('addressee') or '').strip()
-            and classify_entity_type(payer) in {'court', 'ministerio_publico'}):
-        effective['addressee'] = _default_addressee(payer)
+    if payer:
+        court_records = read_json_list(paths.court_emails)
+        normalized_payer, matched_record = _normalize_portuguese_payment_entity(
+            payer,
+            intake=effective,
+            court_records=court_records,
+        )
+        current_addressee = str(effective.get('addressee') or '').strip()
+        if normalized_payer != payer or matched_record is not None:
+            was_default_raw = (not current_addressee) or (current_addressee == _default_addressee(payer))
+            effective['payment_entity'] = normalized_payer
+            if was_default_raw or english_addressee_leakage_token(current_addressee):
+                matched_addr = str((matched_record or {}).get('addressee') or '').strip()
+                effective['addressee'] = matched_addr or _default_addressee(normalized_payer)
+            if matched_record is not None:
+                cleared = set(effective.get('review_cleared_fields') or [])
+                rec_email = str(matched_record.get('email') or '').strip()
+                if rec_email and not str(effective.get('recipient_email') or '').strip() and 'recipient_email' not in cleared:
+                    effective['recipient_email'] = rec_email
+                    effective['court_email'] = rec_email
+                if str(matched_record.get('key') or '').strip() and not str(effective.get('court_email_key') or '').strip():
+                    effective['court_email_key'] = str(matched_record['key']).strip()
+        elif (not current_addressee and classify_entity_type(normalized_payer) in {'court', 'ministerio_publico'}):
+            effective['addressee'] = _default_addressee(normalized_payer)
     if 'transport.km_one_way' in effective.get('review_cleared_fields', []):
         provenance['applied'] = [field for field in provenance['applied'] if field != 'transport.km_one_way']
         provenance['distance_source'] = ''
@@ -7394,13 +7689,29 @@ def _review_effective_intake_standard(effective_intake: dict[str, Any], profile:
 
     try:
         # Match the shared generator's calendar validation before either history read.
-        datetime.strptime(get_service_date_value(effective_intake), "%Y-%m-%d")
+        resolved_service_date = datetime.strptime(get_service_date_value(effective_intake), "%Y-%m-%d").date().isoformat()
     except (IntakeError, ValueError) as exc:
         return {
             "status": "error",
             "message": f"A valid service date in YYYY-MM-DD is required before checking duplicates: {exc}",
             "questions": [],
             "next_safe_action": review_next_safe_action("error"),
+            "send_allowed": False,
+        }
+    today_iso = app_current_date()
+    if resolved_service_date > today_iso:
+        future_questions = question_payload([q for q in missing_questions(effective_intake) if q.get("field") == "service_date"])
+        if not future_questions:
+            future_questions = question_payload([q for q in missing_questions({**effective_intake, "service_date": ""}) if q.get("field") == "service_date"])
+        return {
+            "status": "needs_info",
+            "message": (
+                f"Service date {resolved_service_date} is in the future (after {today_iso}). "
+                "Do not prepare a fee request before the interpreting service takes place."
+            ),
+            "questions": future_questions,
+            "question_text": format_numbered_questions(future_questions),
+            "next_safe_action": review_next_safe_action("needs_info", questions=future_questions),
             "send_allowed": False,
         }
 
@@ -8116,7 +8427,7 @@ def prepare_intakes(
 
     effective_render_previews = render_previews
     preview_warning = ""
-    if render_previews and not shutil.which("pdftoppm"):
+    if render_previews and not shutil.which("pdftoppm") and not _pymupdf_available():
         effective_render_previews = False
         preview_warning = "pdftoppm is not available; PDF generated without PNG preview."
 

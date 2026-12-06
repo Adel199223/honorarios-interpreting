@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import json
 import re
 import sys
@@ -8,12 +9,12 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.generate_pdf import ROOT, get_service_date_value, load_json, service_date_conflict, service_date_conflict_is_confirmed
+    from scripts.generate_pdf import ROOT, current_lisbon_date_obj, get_service_date_value, load_json, service_date_conflict, service_date_conflict_is_confirmed
     from scripts.entity_rules import has_pj_host_building, resolve_entities, source_mentions_non_court_service, source_mentions_pj_context
     from scripts.claim_options import ClaimError, validate_claims
     from scripts.source_classification import classify_source_work
 except ModuleNotFoundError:
-    from generate_pdf import ROOT, get_service_date_value, load_json, service_date_conflict, service_date_conflict_is_confirmed
+    from generate_pdf import ROOT, current_lisbon_date_obj, get_service_date_value, load_json, service_date_conflict, service_date_conflict_is_confirmed
     from entity_rules import has_pj_host_building, resolve_entities, source_mentions_non_court_service, source_mentions_pj_context
     from claim_options import ClaimError, validate_claims
     from source_classification import classify_source_work
@@ -91,6 +92,16 @@ QUESTION_RULES = [
 ]
 
 
+def _is_strictly_future_iso_date(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return False
+    try:
+        return date.fromisoformat(text) > current_lisbon_date_obj()
+    except ValueError:
+        return False
+
+
 def get_nested(data: dict[str, Any], field_path: str) -> Any:
     value: Any = data
     for part in field_path.split("."):
@@ -116,7 +127,9 @@ def rule_applies(rule: dict[str, str], intake: dict[str, Any]) -> bool:
     entities = resolve_entities(intake)
     if unless == "effective_service_date_available":
         try:
-            get_service_date_value(intake)
+            eff_date = get_service_date_value(intake)
+            if _is_strictly_future_iso_date(eff_date):
+                return True
             return False
         except Exception:
             return True
@@ -219,8 +232,12 @@ def missing_questions(intake: dict[str, Any]) -> list[dict[str, Any]]:
                                 answer_hint='Example: Tribunal de Beja or Esquadra da PSP de Moura.')
             questions.append(question)
             continue
-        if not has_value(intake, rule["field"]):
+        if not has_value(intake, rule["field"]) or (
+            rule["field"] == "service_date"
+            and _is_strictly_future_iso_date(intake.get("service_date"))
+        ):
             question = {**rule, "number": len(questions) + 1}
+            source_future_dates = intake.get("future_appointment_dates") or []
             if (
                 rule["field"] == "service_date"
                 and isinstance(photo_defaults, dict)
@@ -235,6 +252,25 @@ def missing_questions(intake: dict[str, Any]) -> list[dict[str, Any]]:
                     ),
                     answer_hint=(
                         "Do not draft before the service happens. After it is completed, enter the actual service date in YYYY-MM-DD."
+                    ),
+                )
+            elif (
+                rule["field"] == "service_date"
+                and (
+                    (isinstance(source_future_dates, list) and source_future_dates)
+                    or _is_strictly_future_iso_date(intake.get("service_date"))
+                )
+            ):
+                future_dates = ", ".join(
+                    str(item) for item in (source_future_dates or [intake.get("service_date")]) if item
+                )
+                question.update(
+                    question=(
+                        f"This notice refers to a future interpreting appointment ({future_dates}). "
+                        "On which date did you actually complete the in-person interpreting service?"
+                    ),
+                    answer_hint=(
+                        "Do not draft before the service happens. After it is completed, enter the actual completed date in YYYY-MM-DD."
                     ),
                 )
             elif travel_only and rule['field'] == 'service_date':
